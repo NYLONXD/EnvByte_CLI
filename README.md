@@ -88,11 +88,13 @@ opens nothing new.
 - Project names are unique per account, so two teams can both have a `backend`
 - Signup, email verification, sign-in, rotating refresh sessions, password reset
 - Owner, admin, member and viewer roles
-- Expiring, single-use invitations that are not credentials and cannot be forwarded
+- Expiring, single-use invitations that are not credentials, cannot be forwarded and can be taken back
+- A sign-in that only ever goes to the server that issued it, whatever a cloned folder asks for
+- A warning when a teammate's identity key changed, before anything is sealed to the new one
 - Versioned history, local snapshots, and rollback on either side
 - Retry-safe idempotent pushes
-- Per-project audit log
-- Rate limits, request limits, structured JSON logs, health probes
+- Per-project audit log, including who pulled
+- Rate limits, per-account limits, request limits, structured JSON logs, health probes
 - Non-root, read-only API container
 
 ## Prerequisites
@@ -119,10 +121,11 @@ All commands below are run from the repository root.
 ### 1. Configure local secrets
 
 ```bash
-cp .env.example .env
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> .env
+echo "ENVBYTE_JWT_SECRET=$(openssl rand -hex 32)" >> .env
 ```
 
-For local development the example values work, but changing `POSTGRES_PASSWORD` and `ENVBYTE_JWT_SECRET` is recommended. The `.env` file is ignored by Git.
+On Windows, run this in Git Bash. There are no default values, and the API refuses the ones this repository used to ship: anyone who knows the JWT secret can sign in as any user. The `.env` file is ignored by Git. [`.env.example`](.env.example) lists the other settings.
 
 If PostgreSQL was previously started with another password, either keep that original password in `.env` or intentionally recreate the local database volume. Recreating the volume permanently deletes its local Envbyte data.
 
@@ -218,9 +221,10 @@ envbyte logs --remote
 nothing to write down and nothing to store in a password manager — the sealed
 copy lives on the server and only your device can open it.
 
-Your identity key is created on first use at `~/.envbyte-identity`. Treat it
-like an SSH private key. If you lose it, an admin can grant you access again; if
-it leaks, rotate the project key.
+Your identity key is created when you register, at `~/.envbyte-identity`. Treat
+it like an SSH private key, and keep a backup. If you lose it, an admin can
+grant you access again, but in a project nobody else is in there is nobody who
+could. If it leaks, run `envbyte identity replace` and rotate the project key.
 
 Pull the current encrypted version back to disk:
 
@@ -260,6 +264,9 @@ they can `envbyte pull` immediately. Nothing is sent out of band.
 If `envbyte add` reports that the account has no identity key, they have not
 signed in with a current CLI yet. One `envbyte login` publishes it.
 
+`envbyte members` also lists who was invited and has not joined yet. Changed
+your mind? `envbyte remove <user-id>` takes an invitation back.
+
 Manage roles and membership with:
 
 ```bash
@@ -271,9 +278,10 @@ envbyte audit
 
 ### 7. Offboard someone
 
-Removing a member deletes their sealed key on the server and revokes their
-sessions, but they may have kept the key they already opened. Rotating is what
-makes that copy worthless:
+Removing a member deletes their sealed key on the server, revokes their
+sessions, and closes any invitation they were sent or had sent to others. They
+may still have kept the key they already opened. Rotating is what makes that
+copy worthless:
 
 ```bash
 envbyte remove <user-id>
@@ -281,9 +289,13 @@ envbyte rotate
 ```
 
 `envbyte rotate` shows exactly what will happen before asking to proceed: the
-version it moves to, who receives the new key, and how many files will be
-re-encrypted. It refuses to start if any remaining member has no identity key to
-seal to, rather than silently locking them out.
+version it moves to, the fingerprint of everyone who receives the new key, and
+how many files will be re-encrypted. It refuses to start if any remaining member
+has no identity key to seal to, rather than silently locking them out.
+
+If someone's identity key is not the one this folder last sealed to, it shows
+both fingerprints and asks. That is normal after they replaced their key, and it
+is also what a stolen account looks like, so check with them first.
 
 The server applies a rotation in one transaction and rejects it unless it covers
 every current member and every stored file — a half-applied rotation is worse
@@ -293,7 +305,29 @@ on push instead of overwriting a file the team can no longer read.
 Everyone else runs `envbyte pull` to pick up the new key. Project history
 stays readable: members keep their older key versions for reading the past.
 
-Use `envbyte rotate -y` to skip the prompt in a script.
+A rotation also closes invitations nobody has used yet, because they carry the
+retired key. It lists them so you can invite those people again.
+
+Use `envbyte rotate -y` to skip the prompt in a script. It still stops if an
+identity key changed.
+
+### 8. Use a second computer
+
+Your projects are sealed to the identity key on your first computer, so the
+second one needs a copy of it. On the first:
+
+```bash
+envbyte identity export
+```
+
+On the second, `envbyte login` notices that the key is missing and asks for it.
+To do it later instead, run `envbyte identity import`. Then copy the project's
+`.envbyte` file into the same folder there and run `envbyte pull`.
+
+If the first computer is gone, run `envbyte identity replace` on the new one. It
+asks for your password and makes a new key. You get an email about it, and it
+shows in the audit log of each of your projects. An admin of each project then
+runs `envbyte rotate` to let you back in.
 
 ## CLI command reference
 
@@ -301,16 +335,17 @@ Use `envbyte rotate -y` to skip the prompt in a script.
 Account
   envbyte register                        create an account
   envbyte verify                          resend the verification token and finish signing up
-  envbyte login                           sign in (also publishes your identity key)
+  envbyte login                           sign in; offers to import your key on a second computer
   envbyte logout                          sign out on this machine
   envbyte whoami                          show the signed-in account
-  envbyte reset-password                  request a token and set a new password
+  envbyte reset-password                  set a new password and sign out everywhere
 
 Identity
   envbyte identity                        show this device's key and whether it is published
-  envbyte identity publish                publish this device's public key
-  envbyte identity export                 print the secret key, for another machine or CI
-  envbyte identity replace                replace this device's key (needs re-granting)
+  envbyte identity publish                publish this device's key, if the account has none
+  envbyte identity export                 print the secret key, for another computer
+  envbyte identity import                 use the key exported from another computer
+  envbyte identity replace                replace the account's key (needs re-granting)
 
 Projects
   envbyte create <project>                start a project here
@@ -328,9 +363,9 @@ Syncing
 
 Collaboration
   envbyte add <email>                     invite, sealing the project key to them
-  envbyte members                         list members, roles and key versions held
+  envbyte members                         list members, roles, keys held and open invitations
   envbyte role <user-id> <role>           set admin, member or viewer
-  envbyte remove <user-id>                revoke access
+  envbyte remove <user-id>                revoke access, or take an invitation back
   envbyte rotate [-y]                     retire the project key and issue a new one
 
 Inspection
@@ -383,7 +418,7 @@ reference.
 
 | Path | Purpose | Protection |
 |---|---|---|
-| `.envbyte` | Linked project identity and scoped tokens | Atomic write; mode `0600` on Unix |
+| `.envbyte` | Which project the folder is linked to. Holds no key and no token | Atomic write; mode `0600` on Unix |
 | `.envbyte-logs` | Encrypted local snapshots | Atomic write; mode `0600` on Unix |
 | `~/.envbyte-auth` | Global login session | Atomic write; mode `0600` on Unix |
 | `~/.envbyte-identity` | This device's identity key | Atomic write; mode `0600` on Unix |
@@ -398,9 +433,17 @@ Project initialization adds `.envbyte`, `.envbyte-logs`, `.env`, and `.env.*` to
 | Variable | Default | Description |
 |---|---|---|
 | `ENVBYTE_SERVER` | `https://api.envbyte.trackedge.in` | API URL; non-local servers must use HTTPS |
-| `ENVBYTE_IDENTITY_KEY` | unset | Identity secret key for CI, instead of a file on disk |
+| `ENVBYTE_IDENTITY_KEY` | unset | Identity secret key, instead of a file on disk |
 | `ENVBYTE_IDENTITY_FILE` | `~/.envbyte-identity` | Where the identity key is stored |
 | `ENVBYTE_MASTER_KEY` | unset | Only for reading snapshots written before key wrapping |
+
+A sign-in belongs to the server that issued it and is never sent to another one.
+A folder whose `.envbyte` names a different server is refused, because that file
+can arrive with someone else's code. To work with a second server, sign in to it
+with `ENVBYTE_SERVER` set.
+
+CI runners are not supported yet: a runner has no way to sign in by itself. Keep
+the CI's own secrets in the CI's secret store for now.
 
 ### API behind a reverse proxy
 
@@ -416,38 +459,26 @@ rejects anything but the current one. A client that missed a rotation fails
 immediately with a message naming both versions, instead of replacing the file
 with a payload the rest of the team cannot read.
 
-For CI, give the runner its own account and inject that account's identity key
-from the secret store:
-
-```bash
-ENVBYTE_IDENTITY_KEY="$ENVBYTE_CI_IDENTITY" envbyte pull --file .env.ci --force
-```
-
-Generate it once with `envbyte identity export` on a machine signed in as the
-CI account. Because CI is a member like any other, revoking it is
-`envbyte remove` followed by `envbyte rotate` — the same as for a person.
-
-Do not put the key directly into a script, shell history, repository file or CI
-log.
-
 ### Backend
 
-The local Compose stack reads `POSTGRES_PASSWORD`, `ENVBYTE_JWT_SECRET`, `ENVBYTE_EMAIL_MODE`, and `RUST_LOG` from `.env`. All backend settings, including SMTP and token lifetimes, are documented in [`server/README.md`](server/README.md).
+The Compose stack reads the settings in [`.env.example`](.env.example) from `.env`. All backend settings, including token lifetimes and the limits on each account, are documented in [`server/README.md`](server/README.md).
 
 ## Tests and quality checks
 
-Start PostgreSQL, load the same password used by Compose, and run the complete suite:
+Start PostgreSQL and run the complete suite against it, with the password Compose uses:
 
 ```bash
 docker compose up -d postgres
-set -a
-source ./.env
-set +a
-DATABASE_URL="postgres://envbyte:${POSTGRES_PASSWORD}@localhost:5432/envbyte" \
+PASSWORD=$(sed -n 's/^POSTGRES_PASSWORD=//p' .env | tail -n 1)
+DATABASE_URL="postgres://envbyte:$PASSWORD@localhost:5432/envbyte" \
   cargo test --workspace --locked
 ```
 
-The integration suite uses isolated temporary databases and tests registration, verification, authorization boundaries, project creation, invitation and joining, idempotent encrypted pushes, history, and collaborator pulls.
+Do not leave `DATABASE_URL` out. The tests create and drop databases on the
+server it names, and without it they read it from `.env`, which may name a
+production one.
+
+The integration suite uses isolated temporary databases and tests registration, verification, authorization boundaries, project creation, invitation and joining, idempotent encrypted pushes, history, and collaborator pulls. `server/tests/security.rs` holds one test for each security problem that was found and fixed.
 
 Run the remaining checks with:
 
@@ -455,6 +486,7 @@ Run the remaining checks with:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo build --workspace --release --locked
+cargo deny check
 docker compose config --quiet
 ```
 
@@ -518,6 +550,8 @@ Before exposing Envbyte publicly:
 - Set `ENVBYTE_ENV=production`.
 - Configure `ENVBYTE_EMAIL_MODE=smtp` and real SMTP credentials.
 - Generate strong, unique database and JWT secrets and inject them from a secret manager.
+- Set `ENVBYTE_TRUSTED_PROXY_HOPS` to the number of proxies in front of the API.
+- Check that the storage and sign-up limits in [`server/README.md`](server/README.md) suit your team.
 - Use a restricted production PostgreSQL role and tested encrypted backups.
 - Add edge-level distributed rate limiting for multiple API replicas.
 - Send structured logs and health signals to centralized monitoring.

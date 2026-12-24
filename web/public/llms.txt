@@ -31,6 +31,7 @@ Full documentation: https://envbyte.trackedge.in/docs
 - `envbyte logs --remote`: list every pushed version.
 - `envbyte rollback --address <commit>`: roll the server, or only your local copy, back to an earlier version.
 - `envbyte add <email>`: invite a teammate. Only that person's account can accept the invitation.
+- `envbyte identity export` then `envbyte identity import`: set up your second computer.
 - `envbyte role <user-id> <role>`: set a member's role to owner, admin, member or viewer.
 - `envbyte audit`: show who pushed, pulled, invited and rotated, per project.
 - `envbyte remove <user-id>` then `envbyte rotate`: offboard someone. Rotating re-encrypts every file, so anything they kept can't open new versions.
@@ -42,16 +43,16 @@ Full documentation: https://envbyte.trackedge.in/docs
 A command-line tool that syncs a team's .env files through a server that cannot read them. It works like a small, encrypted version control system for environment files.
 
 ### Can the Envbyte server read my secrets?
-No. Files are encrypted on your machine before upload and can only be opened by teammates you invite. The server stores encrypted data only, so a leaked database exposes nothing readable.
+No. Files are encrypted on your machine before upload and can only be opened by teammates you invite. The server stores encrypted data only, so a stolen database exposes no values, only details such as email addresses, project names and file names. An attacker who took over the running server could still try to trick a CLI into using the wrong key; the security policy linked below explains what guards against that.
 
 ### Is Envbyte free?
 Yes. The CLI and server are open source under MIT or Apache-2.0, and the hosted service is currently free.
 
 ### Can I host Envbyte myself?
-Yes. The API ships as a Docker container with its own Postgres. Run `docker compose up -d` on your server and point every laptop at it with `ENVBYTE_SERVER=https://envbyte.your-company.com`.
+Yes. The API ships as a Docker container with its own Postgres. Put two random secrets in `.env`, run `docker compose up -d` on your server and point every laptop at it with `ENVBYTE_SERVER=https://envbyte.your-company.com`.
 
 ### Does Envbyte work in CI?
-Yes. Give each pipeline its own access with `ENVBYTE_IDENTITY_KEY` and run `envbyte pull`. You revoke a pipeline the same way you remove a teammate.
+Not yet. A CI runner has no way to sign in by itself, so keep its secrets in the CI provider's own secret store for now.
 
 ### How is this better than pasting .env files into chat?
 Secrets pasted into chat or email stay in message history and can be forwarded. With Envbyte, the file only ever travels encrypted, invitations can't be forwarded, every change is versioned, and removing someone takes two commands.

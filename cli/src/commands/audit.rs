@@ -2,7 +2,11 @@
 
 use colored::Colorize;
 
-use crate::{commands::context::ProjectContext, core::api::projects, ui};
+use crate::{
+    commands::context::ProjectContext,
+    core::{api::projects, text::printable},
+    ui,
+};
 
 pub async fn show() -> Result<(), String> {
     let context = ProjectContext::load().await?;
@@ -21,10 +25,10 @@ pub async fn show() -> Result<(), String> {
         let action = event["action"].as_str().unwrap_or("unknown");
         println!(
             "  {:<22} {:<14} {:<26} {}",
-            when.dimmed(),
-            actor,
-            action.cyan(),
-            compact(&event["metadata"]).dimmed()
+            printable(when).dimmed(),
+            printable(actor),
+            printable(action).cyan(),
+            printable(&compact(&event["metadata"])).dimmed()
         );
     }
     Ok(())

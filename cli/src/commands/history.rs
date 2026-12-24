@@ -4,7 +4,11 @@ use colored::Colorize;
 
 use crate::{
     commands::context::ProjectContext,
-    core::{api::env, workspace::commit_log},
+    core::{
+        api::env,
+        text::{printable, short_id},
+        workspace::commit_log,
+    },
     ui,
 };
 
@@ -26,18 +30,20 @@ async fn show_remote() -> Result<(), String> {
     for commit in commits {
         println!(
             "  {} {:<20} {:<14} {:<8} {}",
-            commit.commit_id[..8].cyan(),
+            short_id(&commit.commit_id).cyan(),
             commit
                 .created_at
                 .format("%Y-%m-%d %H:%M UTC")
                 .to_string()
                 .dimmed(),
-            commit.author,
+            printable(&commit.author),
             format!("v{}", commit.key_version).dimmed(),
-            commit.message
+            printable(&commit.message)
         );
-        ui::note(&format!("    {}", commit.filename));
+        ui::note(&format!("    {}", printable(&commit.filename)));
     }
+    println!();
+    ui::note("Go back to one with `envbyte rollback --address <id>`.");
     Ok(())
 }
 
@@ -51,10 +57,10 @@ fn show_local(output_file: Option<String>) -> Result<(), String> {
     for commit in &store.commits {
         rendered.push_str(&format!(
             "{}  {}  {}  {}\n",
-            &commit.id[..8],
+            short_id(&commit.id),
             commit.timestamp.format("%Y-%m-%d %H:%M UTC"),
-            commit.filename.as_deref().unwrap_or(".env"),
-            commit.message
+            printable(commit.filename.as_deref().unwrap_or(".env")),
+            printable(&commit.message)
         ));
     }
     match output_file {

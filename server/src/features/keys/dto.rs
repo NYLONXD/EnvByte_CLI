@@ -36,6 +36,9 @@ pub struct RotateResponse {
     pub members_granted: usize,
     pub files_reencrypted: usize,
     pub grants_revoked: u64,
+    /// People who were invited and had not joined. The key sealed for them is
+    /// the one just retired, so they need a new invitation.
+    pub invitations_revoked: Vec<String>,
     /// The commit each file now sits at, so the rotating client can carry its
     /// own checkout forward instead of conflicting with itself.
     pub files: Vec<RotatedCommit>,

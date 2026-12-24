@@ -18,11 +18,10 @@ pub fn get_device_mac() -> Option<String> {
     }
 }
 
-/// Combines OTT + MAC address to form the refresher token.
-/// refresher_token = SHA256(ott + mac_address)
-pub fn make_refresher_token(ott: &str, mac: Option<&str>) -> String {
+/// The enrolment value the server still requires with an invitation. Nothing
+/// reads it back. It used to mix in the MAC address, which told the server
+/// something about the device it had no use for.
+pub fn make_refresher_token(ott: &str) -> String {
     use sha2::{Digest, Sha256};
-    let input = format!("{}{}", ott, mac.unwrap_or_default());
-    let hash = Sha256::digest(input.as_bytes());
-    hex::encode(hash)
+    hex::encode(Sha256::digest(ott.as_bytes()))
 }

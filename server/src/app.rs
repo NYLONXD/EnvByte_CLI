@@ -3,7 +3,7 @@
 //! Every feature contributes its own `routes()`, so the URL surface of the API
 //! is readable in one place without any feature's internals leaking here.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use axum::{
     http::{
@@ -24,7 +24,7 @@ use tower_http::{
 use crate::{
     config,
     features::{accounts, audit, env_files, health, keys, members, projects},
-    infra::{email, rate_limit::RateLimiter},
+    infra::email,
     state::AppState,
 };
 
@@ -47,7 +47,10 @@ pub fn app(state: AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ))
-        .layer(RequestBodyLimitLayer::new(20 * 1024 * 1024))
+        // The largest any route accepts. Most stop far below it.
+        .layer(RequestBodyLimitLayer::new(
+            keys::rotation::MAX_ROTATION_BODY,
+        ))
         .layer(SetSensitiveRequestHeadersLayer::new([
             AUTHORIZATION,
             COOKIE,
@@ -65,17 +68,5 @@ pub fn app(state: AppState) -> Router {
 
 pub fn build_state(pool: sqlx::PgPool, config: config::Config) -> Result<AppState, String> {
     let email = email::build_sender(&config.email)?;
-    let hops = config.trusted_proxy_hops;
-    let general_limiter =
-        Arc::new(RateLimiter::per_minute(config.rate_limit_per_minute).trusting_proxy_hops(hops));
-    let auth_limiter = Arc::new(
-        RateLimiter::per_minute(config.auth_rate_limit_per_minute).trusting_proxy_hops(hops),
-    );
-    Ok(AppState {
-        pool,
-        config: Arc::new(config),
-        email,
-        general_limiter,
-        auth_limiter,
-    })
+    Ok(AppState::new(pool, config, email))
 }

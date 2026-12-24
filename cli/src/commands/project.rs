@@ -5,10 +5,14 @@ use colored::Colorize;
 use crate::{
     commands::context::{account_session, ensure_identity_published},
     core::{
-        api::{client::server_url, projects},
+        api::projects,
         crypto::{generate_data_key, sealing},
         device,
-        workspace::project_config::{self, ProjectConfig},
+        text::printable,
+        workspace::{
+            gitignore,
+            project_config::{self, ProjectConfig},
+        },
     },
     ui,
 };
@@ -44,12 +48,8 @@ pub async fn create(project_name: String) -> Result<(), String> {
         owner_username: None,
         project_id: Some(created.project_id),
         server_url: session.server.clone(),
-        auth_token: None,
-        refresh_token: None,
-        soft_token: Some(created.soft_token),
-        refresher_token: None,
         key_version: Some(created.key_version),
-        synced_commits: Default::default(),
+        ..Default::default()
     })?;
 
     ui::success(&format!("Project '{}' created.", project_name.cyan()));
@@ -83,40 +83,36 @@ pub async fn init(expected_name: Option<String>) -> Result<(), String> {
     if ott.trim().is_empty() {
         return Err("A one-time token is required to join a project.".to_string());
     }
-    let mac = device::get_device_mac();
-    let refresher_token = device::make_refresher_token(&ott, mac.as_deref());
+    let refresher_token = device::make_refresher_token(&ott);
 
     let bar = ui::spinner("Redeeming invitation...");
-    let joined = projects::join(&session, &ott, &refresher_token, mac.as_deref()).await;
+    let joined = projects::join(&session, &ott, &refresher_token).await;
     bar.finish_and_clear();
     let joined = joined?;
 
     if let Some(expected) = &expected_name {
         if !expected.eq_ignore_ascii_case(&joined.project_name) {
             ui::warn(&format!(
-                "This invitation is for '{}/{}', not '{expected}'.",
-                joined.owner_username, joined.project_name
+                "This invitation is for '{}', not '{expected}'.",
+                printable(&format!(
+                    "{}/{}",
+                    joined.owner_username, joined.project_name
+                ))
             ));
         }
     }
 
-    project_config::save(&ProjectConfig {
-        project_name: Some(joined.project_name.clone()),
-        owner_username: Some(joined.owner_username.clone()),
+    let config = ProjectConfig {
+        project_name: Some(joined.project_name),
+        owner_username: Some(joined.owner_username),
         project_id: Some(joined.project_id),
         server_url: session.server.clone(),
-        auth_token: None,
-        refresh_token: None,
-        soft_token: Some(joined.soft_token),
-        refresher_token: Some(refresher_token),
         key_version: Some(joined.key_version),
-        synced_commits: Default::default(),
-    })?;
+        ..Default::default()
+    };
+    project_config::save(&config)?;
 
-    ui::success(&format!(
-        "Joined {}.",
-        format!("{}/{}", joined.owner_username, joined.project_name).cyan()
-    ));
+    ui::success(&format!("Joined {}.", config.qualified_name().cyan()));
     ui::note(&format!(
         "The project key was sealed to your identity ({}).",
         identity.fingerprint()
@@ -128,30 +124,12 @@ pub async fn init(expected_name: Option<String>) -> Result<(), String> {
 
 /// Keeps Envbyte's own files, and every `.env`, out of version control.
 pub fn add_to_gitignore() -> Result<(), String> {
-    let gitignore = std::path::Path::new(".gitignore");
-    let mut existing = std::fs::read_to_string(gitignore).unwrap_or_default();
-    let required = [
-        ".envbyte",
-        ".envbyte-logs",
-        ".env",
-        ".env.*",
-        "!.env.example",
-    ];
-    let mut changed = false;
-    for entry in required {
-        if !existing.lines().any(|line| line.trim() == entry) {
-            if !existing.is_empty() && !existing.ends_with('\n') {
-                existing.push('\n');
-            }
-            existing.push_str(entry);
-            existing.push('\n');
-            changed = true;
-        }
-    }
-    if changed {
-        std::fs::write(gitignore, existing)
-            .map_err(|e| format!("Could not update .gitignore: {e}"))?;
+    let updated = gitignore::protect(std::path::Path::new(".gitignore"))?;
+    if updated.added {
         ui::step("Added Envbyte's files to .gitignore");
+    }
+    if updated.converted {
+        ui::step("Converted .gitignore from UTF-16 to UTF-8, the only kind git reads");
     }
     Ok(())
 }
@@ -175,18 +153,7 @@ pub fn validate_project_name(name: &str) -> Result<(), String> {
 /// Names are shown as `owner/project`, because two accounts may each own one
 /// called `backend`.
 pub async fn list() -> Result<(), String> {
-    let session = match crate::core::workspace::project_config::load() {
-        Ok(config) => {
-            let token =
-                crate::commands::context::access_token(&config.server_url, config.auth_token)
-                    .await?;
-            crate::core::api::Session::new(&config.server_url, token)?
-        }
-        Err(_) => {
-            let token = crate::commands::context::access_token(&server_url(), None).await?;
-            crate::core::api::Session::new(&server_url(), token)?
-        }
-    };
+    let session = account_session().await?;
     let projects = projects::list(&session).await?;
     if projects.is_empty() {
         ui::note("No projects yet. Run `envbyte create <name>`.");
@@ -196,8 +163,8 @@ pub async fn list() -> Result<(), String> {
     for project in projects {
         println!(
             "  {:<32} {:<8} key v{}",
-            format!("{}/{}", project.owner_username, project.name).cyan(),
-            project.role,
+            printable(&format!("{}/{}", project.owner_username, project.name)).cyan(),
+            printable(&project.role),
             project.key_version
         );
     }

@@ -7,7 +7,11 @@
 yanked = "deny"
 # Add an entry here only with a dated comment explaining why the advisory does
 # not apply, so an exception cannot quietly become permanent.
-ignore = []
+ignore = [
+    # 2026-12-24: only says that chrono is no longer maintained; no flaw is
+    # known. sqlx depends on it too. Replace it with `time` or `jiff`.
+    "RUSTSEC-2026-0543",
+]
 
 [bans]
 multiple-versions = "warn"

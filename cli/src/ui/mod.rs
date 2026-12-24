@@ -21,6 +21,12 @@ pub fn prompt(label: &str) -> Result<String, String> {
     Ok(input.trim().to_string())
 }
 
+/// Whether there is someone at the keyboard to answer a prompt.
+pub fn is_interactive() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}
+
 /// Reads a secret without echoing it.
 pub fn prompt_password(label: &str) -> Result<String, String> {
     rpassword::prompt_password(label).map_err(|e| e.to_string())

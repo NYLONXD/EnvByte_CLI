@@ -8,6 +8,7 @@ use crate::{
     core::{
         crypto::envelope,
         env_files::read_env_file,
+        text::short_id,
         workspace::commit_log::{self, LocalCommit},
     },
     ui,
@@ -41,7 +42,7 @@ pub async fn commit(message: String) -> Result<(), String> {
     ui::field("Message", message.trim());
     ui::note(&format!(
         "Restore it with `envbyte rollback --local {}`.",
-        &id[..8]
+        short_id(&id)
     ));
     Ok(())
 }

@@ -4,23 +4,21 @@ use axum::{
     extract::{Path, State},
     Json,
 };
-use chrono::{Duration, Utc};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::{
     db::audit,
     error::ApiError,
     features::{
-        keys::wrapping::validate_wrapped_key,
-        members::dto::{
-            ChangeRoleRequest, InviteRequest, LookupRequest, LookupResponse, MemberResponse,
+        accounts::validation::normalize_email,
+        members::{
+            dto::{ChangeRoleRequest, LookupRequest, LookupResponse, MemberResponse},
+            invitations::{drop_stray_keys, lock_project, revoke_for, revoke_sent},
         },
     },
     security::{
-        hash_token,
         permissions::{require_admin, require_member},
-        random_token, AuthUser,
+        AuthUser,
     },
     state::AppState,
 };
@@ -38,7 +36,7 @@ pub async fn lookup(
     Json(request): Json<LookupRequest>,
 ) -> Result<Json<LookupResponse>, ApiError> {
     require_admin(&state.pool, project_id, user.id).await?;
-    let email = request.email.trim().to_lowercase();
+    let email = normalize_email(&request.email)?;
     let row = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
         "SELECT id, username, public_key FROM users
          WHERE lower(email) = lower($1) AND email_verified_at IS NOT NULL",
@@ -61,111 +59,6 @@ pub async fn lookup(
         username: row.1,
         public_key,
     }))
-}
-
-pub async fn invite(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Path(project_id): Path<Uuid>,
-    Json(request): Json<InviteRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&state.pool, project_id, user.id).await?;
-    validate_wrapped_key(&request.wrapped_key)?;
-    let email = request.email.trim().to_lowercase();
-    let invitee_id = sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM users
-         WHERE lower(email) = lower($1) AND email_verified_at IS NOT NULL",
-    )
-    .bind(&email)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| {
-        ApiError::NotFound("the invited user must register before being added".to_string())
-    })?;
-    if invitee_id == user.id {
-        return Err(ApiError::BadRequest(
-            "you cannot invite yourself".to_string(),
-        ));
-    }
-    let already_member = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM project_memberships WHERE project_id = $1 AND user_id = $2)",
-    )
-    .bind(project_id)
-    .bind(invitee_id)
-    .fetch_one(&state.pool)
-    .await?;
-    if already_member {
-        return Err(ApiError::Conflict(
-            "user is already a project member".to_string(),
-        ));
-    }
-    let project =
-        sqlx::query_as::<_, (String, i32)>("SELECT name, key_version FROM projects WHERE id = $1")
-            .bind(project_id)
-            .fetch_optional(&state.pool)
-            .await?
-            .ok_or_else(|| ApiError::NotFound("project not found".to_string()))?;
-    let token = Zeroizing::new(random_token(32));
-    let invitation_id = Uuid::new_v4();
-
-    // The invitation and the key grant land together: an invitee who can join
-    // but cannot decrypt is a worse outcome than a failed invite.
-    let mut transaction = state.pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO project_invitations
-         (id, project_id, user_id, email, token_hash, invited_by, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(invitation_id)
-    .bind(project_id)
-    .bind(invitee_id)
-    .bind(&email)
-    .bind(hash_token(&token))
-    .bind(user.id)
-    .bind(Utc::now() + Duration::hours(state.config.invite_ttl_hours))
-    .execute(&mut *transaction)
-    .await?;
-    sqlx::query(
-        "INSERT INTO project_key_grants (id, project_id, user_id, key_version, wrapped_key, granted_by)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (project_id, user_id, key_version)
-         DO UPDATE SET wrapped_key = EXCLUDED.wrapped_key, granted_by = EXCLUDED.granted_by",
-    )
-    .bind(Uuid::new_v4())
-    .bind(project_id)
-    .bind(invitee_id)
-    .bind(project.1)
-    .bind(&request.wrapped_key)
-    .bind(user.id)
-    .execute(&mut *transaction)
-    .await?;
-    audit::record(
-        &mut transaction,
-        Some(user.id),
-        Some(project_id),
-        "collaborator.invited",
-        "user",
-        Some(invitee_id),
-        serde_json::json!({ "email": email, "key_version": project.1 }),
-    )
-    .await?;
-    transaction.commit().await?;
-
-    if let Err(error) = state
-        .email
-        .send_invitation(&email, &project.0, &token, &state.config.public_cli_url)
-        .await
-    {
-        tracing::error!(%error, invitation_id = %invitation_id, "invitation delivery failed");
-        let _ = sqlx::query("DELETE FROM project_invitations WHERE id = $1")
-            .bind(invitation_id)
-            .execute(&state.pool)
-            .await;
-        return Err(ApiError::Internal);
-    }
-    Ok(Json(
-        serde_json::json!({ "ok": true, "expires_in_hours": state.config.invite_ttl_hours }),
-    ))
 }
 
 pub async fn list(
@@ -217,31 +110,68 @@ pub async fn grant_status(
     })))
 }
 
+/// Removes a member, or takes back the invitation of someone who has not
+/// joined yet.
 pub async fn remove(
     State(state): State<AppState>,
     user: AuthUser,
     Path((project_id, target_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&state.pool, project_id, user.id).await?;
     let actor_role = require_member(&state.pool, project_id, user.id).await?;
-    let target_role = require_member(&state.pool, project_id, target_id).await?;
+    require_admin(&state.pool, project_id, user.id).await?;
+    let mut transaction = state.pool.begin().await?;
+    lock_project(&mut transaction, project_id).await?;
+    let target_role = sqlx::query_scalar::<_, String>(
+        "SELECT role FROM project_memberships WHERE project_id = $1 AND user_id = $2",
+    )
+    .bind(project_id)
+    .bind(target_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+
+    let Some(target_role) = target_role else {
+        // They never held a key they could open, so nothing needs rotating:
+        // the server hands sealed keys to members only.
+        if revoke_for(&mut transaction, project_id, target_id).await? == 0 {
+            return Err(ApiError::NotFound(
+                "no member or open invitation with that user ID".to_string(),
+            ));
+        }
+        drop_stray_keys(&mut transaction, project_id).await?;
+        audit::record(
+            &mut transaction,
+            Some(user.id),
+            Some(project_id),
+            "collaborator.invitation_revoked",
+            "user",
+            Some(target_id),
+            serde_json::json!({}),
+        )
+        .await?;
+        transaction.commit().await?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "rotation_required": false,
+            "invitation_revoked": true,
+        })));
+    };
+
     if target_role == "owner" || (target_role == "admin" && actor_role != "owner") {
         return Err(ApiError::Forbidden);
     }
-    let mut transaction = state.pool.begin().await?;
     sqlx::query("DELETE FROM project_memberships WHERE project_id = $1 AND user_id = $2")
         .bind(project_id)
         .bind(target_id)
         .execute(&mut *transaction)
         .await?;
+    // Every way back in goes with them: invitations still addressed to them,
+    // and any they sent, which could be to an account of their own.
+    revoke_for(&mut transaction, project_id, target_id).await?;
+    let revoked = revoke_sent(&mut transaction, project_id, Some(target_id)).await?;
     // Drops the server's copy of their wrapped keys. They may still hold the
     // data key they unwrapped while a member, which is exactly what a
     // rotation exists to retire.
-    sqlx::query("DELETE FROM project_key_grants WHERE project_id = $1 AND user_id = $2")
-        .bind(project_id)
-        .bind(target_id)
-        .execute(&mut *transaction)
-        .await?;
+    drop_stray_keys(&mut transaction, project_id).await?;
     sqlx::query(
         "UPDATE device_sessions SET revoked_at = now() WHERE project_id = $1 AND user_id = $2",
     )
@@ -256,13 +186,14 @@ pub async fn remove(
         "collaborator.removed",
         "user",
         Some(target_id),
-        serde_json::json!({ "rotation_required": true }),
+        serde_json::json!({ "rotation_required": true, "invitations_revoked": revoked }),
     )
     .await?;
     transaction.commit().await?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "rotation_required": true,
+        "invitations_revoked": revoked,
         "detail": "rotate the project key to retire the copy this member already holds"
     })))
 }

@@ -16,9 +16,23 @@ pub struct Config {
     pub public_cli_url: String,
     pub rate_limit_per_minute: u32,
     pub auth_rate_limit_per_minute: u32,
+    pub signups_per_hour: u32,
+    pub failed_logins_per_account: u32,
+    pub writes_per_hour: u32,
+    pub invitations_per_hour: u32,
+    pub max_projects_per_owner: i64,
+    pub max_storage_bytes_per_owner: i64,
     pub trusted_proxy_hops: usize,
     pub email: EmailConfig,
 }
+
+/// Signing secrets that appear in this public repository or did once. Anyone
+/// can look them up, and whoever knows the secret can sign in as any user.
+const PUBLISHED_SECRETS: [&str; 3] = [
+    "local-development-secret-change-before-production",
+    "replace-with-at-least-32-random-characters",
+    "test-secret-that-is-at-least-thirty-two-characters",
+];
 
 #[derive(Clone, Debug)]
 pub enum EmailConfig {
@@ -37,9 +51,7 @@ impl Config {
         let environment = env::var("ENVBYTE_ENV").unwrap_or_else(|_| "development".to_string());
         let database_url = required("DATABASE_URL")?;
         let jwt_secret = required("ENVBYTE_JWT_SECRET")?;
-        if jwt_secret.len() < 32 {
-            return Err("ENVBYTE_JWT_SECRET must be at least 32 characters".to_string());
-        }
+        validate_jwt_secret(&jwt_secret)?;
         let email = match env::var("ENVBYTE_EMAIL_MODE")
             .unwrap_or_else(|_| "log".to_string())
             .as_str()
@@ -69,18 +81,47 @@ impl Config {
             email_verification_ttl_hours: parse("ENVBYTE_EMAIL_VERIFICATION_TTL_HOURS", 2)?,
             password_reset_ttl_minutes: parse("ENVBYTE_PASSWORD_RESET_TTL_MINUTES", 30)?,
             database_max_connections: parse("DATABASE_MAX_CONNECTIONS", 20)?,
-            public_cli_url: env::var("ENVBYTE_PUBLIC_CLI_URL")
-                .unwrap_or_else(|_| "https://envbyte.trackedge.in".to_string()),
+            public_cli_url: optional("ENVBYTE_PUBLIC_CLI_URL")
+                .unwrap_or_else(|| "https://envbyte.trackedge.in".to_string()),
             rate_limit_per_minute: parse("ENVBYTE_RATE_LIMIT_PER_MINUTE", 300)?,
             auth_rate_limit_per_minute: parse("ENVBYTE_AUTH_RATE_LIMIT_PER_MINUTE", 20)?,
+            signups_per_hour: parse("ENVBYTE_SIGNUPS_PER_HOUR", 20)?,
+            failed_logins_per_account: parse("ENVBYTE_FAILED_LOGINS_PER_ACCOUNT", 20)?,
+            writes_per_hour: parse("ENVBYTE_WRITES_PER_HOUR", 300)?,
+            invitations_per_hour: parse("ENVBYTE_INVITATIONS_PER_HOUR", 30)?,
+            max_projects_per_owner: parse("ENVBYTE_MAX_PROJECTS", 100)?,
+            max_storage_bytes_per_owner: parse::<u32>("ENVBYTE_MAX_STORAGE_MB", 20)
+                .map(|megabytes| i64::from(megabytes) * 1024 * 1024)?,
             trusted_proxy_hops: parse("ENVBYTE_TRUSTED_PROXY_HOPS", 0)?,
             email,
         })
     }
 }
 
+fn validate_jwt_secret(secret: &str) -> Result<(), String> {
+    const HOW: &str = "Generate one with `openssl rand -hex 32`";
+    if PUBLISHED_SECRETS.contains(&secret.trim()) {
+        return Err(format!(
+            "ENVBYTE_JWT_SECRET is an example value from the Envbyte repository. Anyone could \
+             use it to sign in as any of your users. {HOW}"
+        ));
+    }
+    if secret.len() < 32 {
+        return Err(format!(
+            "ENVBYTE_JWT_SECRET must be at least 32 characters. {HOW}"
+        ));
+    }
+    Ok(())
+}
+
 fn required(name: &str) -> Result<String, String> {
-    env::var(name).map_err(|_| format!("Missing required environment variable {name}"))
+    optional(name).ok_or_else(|| format!("Missing required environment variable {name}"))
+}
+
+/// Set but empty counts as missing: that is what a blank line in `.env` or
+/// Compose passes on.
+fn optional(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
 fn parse<T>(name: &str, default: T) -> Result<T, String>
@@ -88,8 +129,52 @@ where
     T: FromStr,
     T::Err: std::fmt::Display,
 {
-    match env::var(name) {
-        Ok(value) => value.parse().map_err(|e| format!("Invalid {name}: {e}")),
-        Err(_) => Ok(default),
+    match optional(name) {
+        Some(value) => value.parse().map_err(|e| format!("Invalid {name}: {e}")),
+        None => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_signing_secrets_anyone_can_look_up() {
+        for secret in PUBLISHED_SECRETS {
+            assert!(validate_jwt_secret(secret).is_err(), "accepted {secret}");
+        }
+        assert!(validate_jwt_secret("too-short").is_err());
+        assert!(validate_jwt_secret("").is_err());
+        assert!(validate_jwt_secret(&crate::security::random_token(32)).is_ok());
+    }
+
+    #[test]
+    fn a_blank_setting_counts_as_not_set() {
+        // Names of its own, so that no other test can be reading them.
+        std::env::set_var("ENVBYTE_TEST_BLANK", " ");
+        std::env::set_var("ENVBYTE_TEST_LIMIT", "50");
+        assert!(required("ENVBYTE_TEST_BLANK").is_err());
+        assert_eq!(parse("ENVBYTE_TEST_BLANK", 20), Ok(20));
+        assert_eq!(parse("ENVBYTE_TEST_LIMIT", 20), Ok(50));
+        assert!(parse("ENVBYTE_TEST_LIMIT", false).is_err());
+    }
+
+    /// Whatever the repository ships as a setting must never start a server.
+    #[test]
+    fn the_shipped_configuration_holds_no_usable_secret() {
+        for file in [
+            include_str!("../../docker-compose.yml"),
+            include_str!("../../.env.example"),
+        ] {
+            for line in file.lines().filter(|line| line.contains("JWT_SECRET")) {
+                for word in line.split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c))) {
+                    assert!(
+                        word.len() < 32 || validate_jwt_secret(word).is_err(),
+                        "{word} would be accepted"
+                    );
+                }
+            }
+        }
     }
 }

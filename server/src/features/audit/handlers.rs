@@ -23,6 +23,8 @@ pub struct AuditEvent {
     pub created_at: DateTime<Utc>,
 }
 
+/// The newest changes, and the newest downloads. Each has its own limit, so
+/// that a script pulling all day cannot push a removal off the end.
 pub async fn list(
     State(state): State<AppState>,
     user: AuthUser,
@@ -32,10 +34,17 @@ pub async fn list(
     let events = sqlx::query_as::<_, AuditEvent>(
         "SELECT a.id, u.username AS actor, a.action, a.target_type, a.target_id, a.metadata,
                 a.created_at
-         FROM audit_events a LEFT JOIN users u ON u.id = a.actor_id
-         WHERE a.project_id = $1 ORDER BY a.created_at DESC LIMIT 500",
+         FROM (
+             (SELECT * FROM audit_events WHERE project_id = $1 AND action <> $2
+              ORDER BY created_at DESC LIMIT 500)
+             UNION ALL
+             (SELECT * FROM audit_events WHERE project_id = $1 AND action = $2
+              ORDER BY created_at DESC LIMIT 500)
+         ) a LEFT JOIN users u ON u.id = a.actor_id
+         ORDER BY a.created_at DESC",
     )
     .bind(project_id)
+    .bind(crate::db::audit::PULLED)
     .fetch_all(&state.pool)
     .await?;
     Ok(Json(events))

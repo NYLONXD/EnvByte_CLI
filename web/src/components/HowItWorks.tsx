@@ -27,7 +27,7 @@ const STOPS: Stop[] = [
     title: "Stored as noise",
     sealed: true,
     diagram: { name: "Envbyte server", detail: "encrypted files only", note: "can't open what it stores" },
-    body: "The server keeps your files in a form it can't read, so a leaked database gives an attacker nothing.",
+    body: "The server keeps your files in a form it can't read. Someone who steals its database can't open them either.",
   },
   {
     title: "Opened only by your team",

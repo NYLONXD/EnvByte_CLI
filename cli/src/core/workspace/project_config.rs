@@ -1,8 +1,12 @@
 //! `.envbyte` - links a directory to a project.
 //!
-//! Holds no key material. The project key is sealed on the server and opened
-//! with the device identity, so losing this file costs you nothing but the
-//! link itself.
+//! Holds no keys and no credentials. The project key is sealed on the server
+//! and opened with the device identity, so losing this file costs you nothing
+//! but the link itself.
+//!
+//! Nothing in it is trusted either: a `.envbyte` can arrive inside somebody
+//! else's repository. `commands::context` checks the server it names against
+//! the one this device is signed in to before anything is sent.
 
 use std::{
     collections::BTreeMap,
@@ -11,9 +15,15 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::workspace::paths::secure_atomic_write;
+use crate::core::{
+    api::client::DEFAULT_SERVER, text::printable, workspace::paths::secure_atomic_write,
+};
 
 const CONFIG_FILE: &str = ".envbyte";
+
+/// Where the hosted service lived before it moved. Nothing answers there now,
+/// and folders linked before the move still name it.
+const RETIRED_SERVER: &str = "https://greenbyte-cli.onrender.com";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProjectConfig {
@@ -24,12 +34,6 @@ pub struct ProjectConfig {
     pub owner_username: Option<String>,
     pub project_id: Option<String>,
     pub server_url: String,
-    pub auth_token: Option<String>,
-    #[serde(default)]
-    pub refresh_token: Option<String>,
-    pub soft_token: Option<String>,
-    /// Device enrolment token from the join flow.
-    pub refresher_token: Option<String>,
     /// Last key version this checkout saw, for a friendlier status display.
     #[serde(default)]
     pub key_version: Option<i32>,
@@ -38,6 +42,11 @@ pub struct ProjectConfig {
     /// this checkout never saw.
     #[serde(default)]
     pub synced_commits: BTreeMap<String, String>,
+    /// The identity key fingerprint each member had when a project key was
+    /// last sealed to them from here, by user ID. A different one later means
+    /// a new device or a stolen account, and only a person can tell which.
+    #[serde(default)]
+    pub known_keys: BTreeMap<String, String>,
 }
 
 impl ProjectConfig {
@@ -45,10 +54,19 @@ impl ProjectConfig {
     /// accounts may each have one called `backend`.
     pub fn qualified_name(&self) -> String {
         match (&self.owner_username, &self.project_name) {
-            (Some(owner), Some(name)) => format!("{owner}/{name}"),
-            (None, Some(name)) => name.clone(),
+            (Some(owner), Some(name)) => printable(&format!("{owner}/{name}")),
+            (None, Some(name)) => printable(name),
             _ => "unknown project".to_string(),
         }
+    }
+
+    /// The fingerprint this folder last knew a member by, if their key is a
+    /// different one now.
+    pub fn changed_key(&self, user_id: &str, fingerprint: &str) -> Option<&str> {
+        self.known_keys
+            .get(user_id)
+            .map(String::as_str)
+            .filter(|known| *known != fingerprint)
     }
 
     pub fn require_project_id(&self) -> Result<&str, String> {
@@ -76,8 +94,15 @@ pub fn load() -> Result<ProjectConfig, String> {
     }
     let raw =
         std::fs::read_to_string(&path).map_err(|e| format!("Could not read .envbyte: {e}"))?;
-    let config: ProjectConfig =
-        serde_json::from_str(&raw).map_err(|e| format!("Corrupt .envbyte file: {e}"))?;
+    parse(&raw)
+}
+
+fn parse(raw: &str) -> Result<ProjectConfig, String> {
+    let mut config: ProjectConfig =
+        serde_json::from_str(raw).map_err(|e| format!("Corrupt .envbyte file: {e}"))?;
+    if config.server_url.trim_end_matches('/') == RETIRED_SERVER {
+        config.server_url = DEFAULT_SERVER.to_string();
+    }
     crate::core::api::client::validate_server_url(&config.server_url)?;
     Ok(config)
 }
@@ -105,13 +130,31 @@ mod tests {
     }
 
     #[test]
-    fn older_config_files_without_the_new_fields_still_load() {
+    fn older_config_files_still_load_and_shed_their_tokens() {
         let raw = r#"{"project_name":"api","project_id":"id","server_url":"https://example.com",
-                      "auth_token":null,"soft_token":null,"refresher_token":null}"#;
-        let config: ProjectConfig = serde_json::from_str(raw).unwrap();
+                      "auth_token":"a","soft_token":"b","refresher_token":"c"}"#;
+        let config = parse(raw).unwrap();
         assert_eq!(config.owner_username, None);
         assert_eq!(config.key_version, None);
         assert!(config.synced_commits.is_empty());
         assert_eq!(config.project_name.as_deref(), Some("api"));
+        assert!(!serde_json::to_string(&config).unwrap().contains("token"));
+    }
+
+    #[test]
+    fn notices_a_key_that_is_not_the_one_seen_before() {
+        let config = ProjectConfig {
+            known_keys: BTreeMap::from([("bob".to_string(), "aaaa".to_string())]),
+            ..Default::default()
+        };
+        assert_eq!(config.changed_key("bob", "aaaa"), None);
+        assert_eq!(config.changed_key("bob", "bbbb"), Some("aaaa"));
+        assert_eq!(config.changed_key("carol", "bbbb"), None);
+    }
+
+    #[test]
+    fn folders_linked_before_the_move_use_the_current_address() {
+        let raw = r#"{"project_id":"id","server_url":"https://greenbyte-cli.onrender.com/"}"#;
+        assert_eq!(parse(raw).unwrap().server_url, DEFAULT_SERVER);
     }
 }

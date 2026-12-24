@@ -23,6 +23,22 @@ pub struct InviteRequest {
     /// Without it the invitee joins but cannot read anything, so the invite
     /// and the grant are written in one transaction.
     pub wrapped_key: String,
+    /// The version of the key that was sealed, so that an invitation racing a
+    /// rotation cannot hand over a retired key as if it were the new one.
+    /// Clients older than 0.6 omit it.
+    #[serde(default)]
+    pub key_version: Option<i32>,
+}
+
+/// An invitation that has not been used yet.
+#[derive(Serialize, sqlx::FromRow)]
+pub struct PendingInvitation {
+    pub user_id: Uuid,
+    pub username: String,
+    pub email: String,
+    pub invited_by: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]

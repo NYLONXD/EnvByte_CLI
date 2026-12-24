@@ -6,7 +6,11 @@ use uuid::Uuid;
 
 use crate::{db::audit, error::ApiError, state::AppState};
 
-pub const MAX_ENCRYPTED_CONTENT: usize = 16 * 1024 * 1024;
+/// Room for about 1.1 MB of plaintext, far more than any `.env` file needs.
+pub const MAX_ENCRYPTED_CONTENT: usize = 2 * 1024 * 1024;
+
+/// The largest push request: the content, and a little JSON around it.
+pub const MAX_PUSH_BODY: usize = MAX_ENCRYPTED_CONTENT + 16 * 1024;
 
 /// Rejects content encrypted under anything but the project's current data key.
 ///
@@ -20,12 +24,7 @@ pub async fn verify_key_version(
     project_id: Uuid,
     presented: i32,
 ) -> Result<(), ApiError> {
-    let expected =
-        sqlx::query_scalar::<_, i32>("SELECT key_version FROM projects WHERE id = $1 FOR SHARE")
-            .bind(project_id)
-            .fetch_optional(&mut **transaction)
-            .await?
-            .ok_or_else(|| ApiError::NotFound("project not found".to_string()))?;
+    let expected = lock_key_version(transaction, project_id).await?;
     if presented != expected {
         return Err(ApiError::Conflict(format!(
             "this content was encrypted with project key version {presented}, but the project \
@@ -33,6 +32,19 @@ pub async fn verify_key_version(
         )));
     }
     Ok(())
+}
+
+/// Reads the project's current key version and keeps a rotation from changing
+/// it until the caller commits.
+async fn lock_key_version(
+    transaction: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+) -> Result<i32, ApiError> {
+    sqlx::query_scalar::<_, i32>("SELECT key_version FROM projects WHERE id = $1 FOR SHARE")
+        .bind(project_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("project not found".to_string()))
 }
 
 /// Refuses a write edited from anything but the file's current commit, so a
@@ -53,17 +65,47 @@ pub fn require_current_base(base: Option<Uuid>, current: Option<Uuid>) -> Result
     })
 }
 
-/// Accepts only a bare `.env*` filename in the project root - no directories,
-/// no traversal, no absolute paths.
+/// Accepts only names that are plainly an environment file: `.env`, or `.env`
+/// with a suffix, such as `.env.local`, `.env-staging` or `.env_test`.
+///
+/// Teammates write these files into their own folders, so the name matters as
+/// much as the content. This leaves out paths, Envbyte's own `.envbyte`, the
+/// `.envrc` that direnv runs as a script, and characters that a terminal or
+/// Windows treats as something other than part of a name.
 pub fn validate_filename(value: &str) -> Result<(), ApiError> {
-    let path = std::path::Path::new(value);
-    if !value.starts_with(".env")
-        || value.len() > 255
-        || path.is_absolute()
-        || path.components().count() != 1
+    let suffix = value.strip_prefix(".env");
+    let valid = value.len() <= 255
+        && suffix.is_some_and(|suffix| {
+            suffix.is_empty()
+                || suffix.len() > 1
+                    && suffix.starts_with(['.', '-', '_'])
+                    && !suffix.ends_with('.')
+                    && suffix
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
+        });
+    if !valid {
+        return Err(ApiError::BadRequest(
+            "invalid environment filename; use .env or a name like .env.production".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Commit messages are printed in teammates' terminals, where an escape
+/// sequence could erase or fake the lines around it.
+pub fn validate_message(value: &str) -> Result<(), ApiError> {
+    if value.trim().is_empty() || value.len() > 500 {
+        return Err(ApiError::BadRequest(
+            "commit message must be 1-500 characters".to_string(),
+        ));
+    }
+    if value
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
     {
         return Err(ApiError::BadRequest(
-            "invalid environment filename".to_string(),
+            "commit message must not contain control characters".to_string(),
         ));
     }
     Ok(())
@@ -88,6 +130,17 @@ pub async fn rollback_to_commit(
     .ok_or_else(|| ApiError::NotFound("commit not found in this project".to_string()))?;
     let (version_id, file_id, filename, key_version) = row;
     let mut transaction = state.pool.begin().await?;
+    // Restoring it as it is would put the file back within reach of anyone
+    // who only holds the retired key, which is what the rotation was for.
+    // The client can restore it properly: decrypt it and push it again.
+    let current_version = lock_key_version(&mut transaction, project_id).await?;
+    if key_version != current_version {
+        return Err(ApiError::Conflict(format!(
+            "that version is still encrypted with project key {key_version}, which was retired \
+             when the project moved to key {current_version}; update Envbyte, and its rollback \
+             will encrypt it again with the current key"
+        )));
+    }
     sqlx::query("UPDATE env_files SET current_version_id = $1, updated_at = now() WHERE id = $2")
         .bind(version_id)
         .bind(file_id)
@@ -130,11 +183,51 @@ mod tests {
     }
 
     #[test]
-    fn rejects_filename_traversal() {
-        assert!(validate_filename(".env.production").is_ok());
-        assert!(validate_filename("../.env").is_err());
-        assert!(validate_filename(".env/secret").is_err());
-        assert!(validate_filename("/etc/.env").is_err());
-        assert!(validate_filename("secrets.txt").is_err());
+    fn accepts_ordinary_environment_filenames() {
+        for name in [
+            ".env",
+            ".env.production",
+            ".env.production.local",
+            ".env-staging",
+            ".env_test",
+            ".env.ci-2",
+        ] {
+            assert!(validate_filename(name).is_ok(), "refused {name}");
+        }
+    }
+
+    #[test]
+    fn refuses_filenames_that_could_do_harm() {
+        for name in [
+            "../.env",
+            ".env/secret",
+            ".env\\secret",
+            "/etc/.env",
+            "secrets.txt",
+            "",
+            ".envbyte",
+            ".envbyte-logs",
+            ".envrc",
+            ".env.",
+            ".env.local.",
+            ".env.local ",
+            ".env.x:stream",
+            ".env.\u{1b}[2K",
+            ".env.p\u{440}od",
+        ] {
+            assert!(validate_filename(name).is_err(), "accepted {name:?}");
+        }
+        assert!(validate_filename(&format!(".env.{}", "a".repeat(255))).is_err());
+    }
+
+    #[test]
+    fn refuses_messages_a_terminal_would_act_on() {
+        assert!(validate_message("rotate the DB password").is_ok());
+        assert!(validate_message("first line\nsecond line").is_ok());
+        assert!(validate_message("\u{92a}\u{93e}\u{938}\u{935}\u{930}\u{94d}\u{921}").is_ok());
+        assert!(validate_message("done\u{1b}[1A\u{1b}[2K").is_err());
+        assert!(validate_message("done\u{9b}2K").is_err());
+        assert!(validate_message("  ").is_err());
+        assert!(validate_message(&"a".repeat(501)).is_err());
     }
 }

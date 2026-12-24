@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use axum::{
-    http::StatusCode,
+    http::{header::RETRY_AFTER, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -25,10 +27,27 @@ pub enum ApiError {
         message: String,
         current_commit_id: Option<Uuid>,
     },
+    /// Something was done too often, and has to wait.
+    #[error("{message}")]
+    TooMany { message: String, wait: Duration },
+    #[error("the server is busy; try again in a few seconds")]
+    Busy,
     #[error("request timed out")]
     Timeout,
     #[error("internal server error")]
     Internal,
+}
+
+impl ApiError {
+    /// `what` says which limit was reached; how long to wait is added.
+    pub fn too_many(what: &str, wait: Duration) -> Self {
+        let minutes = wait.as_secs().div_ceil(60).max(1);
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        Self::TooMany {
+            message: format!("{what}; try again in {minutes} {unit}"),
+            wait,
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -39,6 +58,8 @@ impl IntoResponse for ApiError {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) | Self::Stale { .. } => StatusCode::CONFLICT,
+            Self::TooMany { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
             Self::Timeout => StatusCode::REQUEST_TIMEOUT,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -52,7 +73,16 @@ impl IntoResponse for ApiError {
             }),
             _ => json!({ "error": self.to_string() }),
         };
-        (status, Json(body)).into_response()
+        let retry_after = match &self {
+            Self::TooMany { wait, .. } => Some(wait.as_secs().max(1)),
+            Self::Busy => Some(5),
+            _ => None,
+        };
+        let mut response = (status, Json(body)).into_response();
+        if let Some(seconds) = retry_after {
+            response.headers_mut().insert(RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }
 

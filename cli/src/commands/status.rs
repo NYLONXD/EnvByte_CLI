@@ -3,11 +3,15 @@
 use colored::Colorize;
 
 use crate::{
-    commands::context::access_token,
+    commands::context::{account_session, project_session, KEY_ELSEWHERE_HELP},
     core::{
-        api::{accounts, client::server_url, keys, projects, Session},
-        crypto::{identity, keyring::Keyring},
+        api::{accounts, keys, projects, Session},
+        crypto::{
+            identity::{self, fingerprint_of, Identity},
+            keyring::Keyring,
+        },
         env_files::env_file_path,
+        text::{printable, short_id},
         workspace::{commit_log, global_auth, project_config},
     },
     ui,
@@ -19,13 +23,18 @@ pub async fn show() -> Result<(), String> {
     let config = project_config::exists()
         .then(project_config::load)
         .transpose()?;
-    let server = config
-        .as_ref()
-        .map(|config| config.server_url.clone())
-        .unwrap_or_else(server_url);
-
-    let session = report_account(&server).await;
-    report_identity();
+    let session = match &config {
+        Some(config) => project_session(config).await,
+        None => account_session().await,
+    };
+    let identity = match identity::load() {
+        Ok(identity) => identity,
+        Err(error) => {
+            ui::warn(&format!("Identity key unavailable: {error}"));
+            None
+        }
+    };
+    let session = report_account(session, identity.as_ref()).await;
 
     let Some(config) = config else {
         println!();
@@ -37,12 +46,12 @@ pub async fn show() -> Result<(), String> {
     println!();
     ui::field("Project", &config.qualified_name());
     if let Some(id) = &config.project_id {
-        ui::field("ID", id);
+        ui::field("ID", &printable(id));
     }
-    ui::field("Server", &config.server_url);
+    ui::field("Server", &printable(&config.server_url));
 
     if let (Some(session), Some(project_id)) = (&session, config.project_id.as_deref()) {
-        report_project_key(session, project_id).await;
+        report_project_key(session, project_id, identity.as_ref()).await;
     }
     report_env_file();
     report_snapshots();
@@ -50,57 +59,83 @@ pub async fn show() -> Result<(), String> {
 }
 
 /// Confirms the stored session still works, rather than just that a token file
-/// exists.
-async fn report_account(server: &str) -> Option<Session> {
-    let stored = global_auth::load().unwrap_or_default();
-    let Ok(token) = access_token(server, None).await else {
-        ui::field(
-            "Account",
-            &"not signed in (run `envbyte login`)".red().to_string(),
-        );
-        return None;
-    };
-    let Ok(session) = Session::new(server, token) else {
-        ui::field("Account", &"unusable server URL".red().to_string());
-        return None;
+/// exists, and that this computer holds the key the account uses.
+async fn report_account(
+    session: Result<Session, String>,
+    identity: Option<&Identity>,
+) -> Option<Session> {
+    let session = match session {
+        Ok(session) => session,
+        Err(reason) => {
+            let state = match global_auth::load() {
+                Ok(auth) if auth.is_signed_in() => "not usable here",
+                _ => "not signed in",
+            };
+            ui::field("Account", &state.red().to_string());
+            ui::warn(&reason);
+            report_identity(identity);
+            return None;
+        }
     };
     match accounts::me(&session).await {
         Ok(profile) => {
             ui::field(
                 "Account",
-                &format!("{} <{}>", profile.username.cyan(), profile.email),
+                &format!(
+                    "{} <{}>",
+                    printable(&profile.username).cyan(),
+                    printable(&profile.email)
+                ),
             );
-            if profile.public_key.is_none() {
-                ui::warn("No identity key published. Run `envbyte identity publish`.");
-            }
+            report_identity(identity);
+            report_published_key(identity, profile.public_key.as_deref());
             Some(session)
         }
         Err(error) => {
+            let stored = global_auth::load().unwrap_or_default();
             ui::field(
                 "Account",
-                &stored.email.unwrap_or_else(|| "unknown".to_string()),
+                &printable(&stored.email.unwrap_or_else(|| "unknown".to_string())),
             );
-            ui::warn(&format!("Could not reach the server: {error}"));
+            ui::warn(&format!("Could not check your account: {error}"));
+            report_identity(identity);
             None
         }
     }
 }
 
-fn report_identity() {
-    match identity::load_or_create() {
-        Ok((identity, created)) => {
-            ui::field("Identity", &identity.fingerprint());
-            if created {
-                ui::note("Created just now; publish it with `envbyte identity publish`.");
-            }
-        }
-        Err(error) => ui::warn(&format!("Identity key unavailable: {error}")),
+fn report_identity(identity: Option<&Identity>) {
+    match identity {
+        Some(identity) => ui::field("Identity", &identity.fingerprint()),
+        None => ui::field("Identity", &"none on this computer".yellow().to_string()),
+    }
+}
+
+fn report_published_key(identity: Option<&Identity>, published: Option<&str>) {
+    let Some(published) = published else {
+        ui::warn("No identity key published. Run `envbyte identity publish`.");
+        return;
+    };
+    let mine = identity.map(Identity::public_key_base64);
+    if mine.as_deref() != Some(published) {
+        ui::warn(&format!(
+            "Your account uses a different identity key: {}",
+            fingerprint_of(published).unwrap_or_else(|_| "unreadable".to_string())
+        ));
+        println!("{KEY_ELSEWHERE_HELP}");
     }
 }
 
 /// Reports which project key versions this device can actually open - the
 /// question that matters after a rotation.
-async fn report_project_key(session: &Session, project_id: &str) {
+async fn report_project_key(session: &Session, project_id: &str, identity: Option<&Identity>) {
+    let Some(identity) = identity else {
+        ui::field(
+            "Project key",
+            &"needs your identity key".yellow().to_string(),
+        );
+        return;
+    };
     let held = match keys::grants(session, project_id).await {
         Ok(grants) => grants,
         Err(error) => {
@@ -109,17 +144,13 @@ async fn report_project_key(session: &Session, project_id: &str) {
             return;
         }
     };
-    let Ok((identity, _)) = identity::load_or_create() else {
-        ui::field("Project key", &"identity unavailable".yellow().to_string());
-        return;
-    };
     // Report what actually opens, not merely what was handed over.
-    let keyring = match Keyring::open(held, &identity) {
+    let keyring = match Keyring::open(held, identity) {
         Ok(keyring) => keyring,
         Err(error) => {
             ui::field("Project key", &"unreadable".red().to_string());
             ui::note(&error);
-            ui::note("If you replaced your identity key, ask an admin to re-grant access.");
+            ui::note("If you replaced your identity key, ask an admin to run `envbyte rotate`.");
             return;
         }
     };
@@ -137,7 +168,7 @@ async fn report_project_key(session: &Session, project_id: &str) {
                     .yellow()
                     .to_string(),
             );
-            ui::note("Ask an admin to grant you the current key.");
+            ui::note("Ask an admin to run `envbyte rotate`, which seals the new key to you.");
         }
         Err(_) => ui::field("Project key", &format!("v{newest}")),
     }
@@ -171,8 +202,8 @@ fn report_snapshots() {
             &format!(
                 "{} total, latest [{}] \"{}\"",
                 store.commits.len(),
-                &latest.id[..8],
-                latest.message
+                short_id(&latest.id),
+                printable(&latest.message)
             ),
         ),
     }

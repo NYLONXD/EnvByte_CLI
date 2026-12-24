@@ -169,7 +169,24 @@ pub fn decode_public_key(encoded: &str) -> Result<PublicKey, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::crypto::generate_data_key;
+    use crate::core::crypto::{generate_data_key, identity::parse_secret};
+
+    /// Sealed by version 0.5.0. If this stops opening, so does every project
+    /// key that is stored on a server.
+    #[test]
+    fn opens_a_key_sealed_by_an_earlier_version() {
+        const SEALED: &str = "greenbyte:wrap:v1:\
+        eyJ2ZXJzaW9uIjoxLCJhbGdvcml0aG0iOiJYMjU1MTktSEtERi1TSEEyNTYtQUVTMjU2R0NNIiwiZXBr\
+        IjoiRENtOXNOdXo2dlRpT053Z0MyS3ZJaVE2OURSa0RLQlgxQmtHRDBybFVpWT0iLCJub25jZSI6IjhF\
+        NXFncWpnVXlpRGVXdWwiLCJjaXBoZXJ0ZXh0IjoiWjF5MTluWXorUG1NUjdjZjhCNE1DUU51RlZ6ZHhV\
+        S0VZVW5vLzZRTTZ3eC9tWjJ6RCt3eUt4MEdPNWZXY3dqWCJ9";
+        let identity = parse_secret(&BASE64.encode([7_u8; 32])).unwrap();
+        assert_eq!(
+            identity.public_key_base64(),
+            "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ+xnTzf3/pe20="
+        );
+        assert_eq!(*open(SEALED, &identity).unwrap(), [42_u8; 32]);
+    }
 
     #[test]
     fn the_recipient_can_open_what_was_sealed_to_them() {

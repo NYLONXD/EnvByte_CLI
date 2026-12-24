@@ -15,14 +15,21 @@ use crate::{
     db::audit,
     error::ApiError,
     features::{
-        env_files::service::{validate_filename, MAX_ENCRYPTED_CONTENT},
+        env_files::{
+            quota::{self, ROTATION_ALLOWANCE},
+            service::MAX_ENCRYPTED_CONTENT,
+        },
         keys::{
             dto::{RotateRequest, RotateResponse, RotatedCommit},
             wrapping::validate_wrapped_key,
         },
+        members::invitations::{drop_stray_keys, lock_project, revoke_sent},
     },
     state::AppState,
 };
+
+/// A rotation carries every file of the project in one request.
+pub const MAX_ROTATION_BODY: usize = 20 * 1024 * 1024;
 
 pub async fn apply(
     state: &AppState,
@@ -33,17 +40,22 @@ pub async fn apply(
     validate_payload(&request)?;
 
     let mut transaction = state.pool.begin().await?;
-    let current_version =
-        sqlx::query_scalar::<_, i32>("SELECT key_version FROM projects WHERE id = $1 FOR UPDATE")
-            .bind(project_id)
-            .fetch_optional(&mut *transaction)
-            .await?
-            .ok_or_else(|| ApiError::NotFound("project not found".to_string()))?;
+    let (_, current_version) = lock_project(&mut transaction, project_id).await?;
     let next_version = current_version + 1;
 
     require_every_member_granted(&mut transaction, project_id, &request).await?;
     let files_by_name =
         require_every_file_reencrypted(&mut transaction, project_id, &request).await?;
+    quota::require_room(
+        &mut transaction,
+        project_id,
+        request.files.iter().map(|file| file.content.len()),
+        state
+            .config
+            .max_storage_bytes_per_owner
+            .saturating_mul(ROTATION_ALLOWANCE),
+    )
+    .await?;
 
     for grant in &request.grants {
         sqlx::query(
@@ -60,17 +72,12 @@ pub async fn apply(
         .await?;
     }
 
+    // Open invitations carry the key being retired. Whoever used one now
+    // would join without being able to read anything.
+    let invitations_revoked = revoke_sent(&mut transaction, project_id, None).await?;
     // Grants belonging to people who have left go entirely; earlier versions
     // held by current members stay, so project history remains readable.
-    let revoked = sqlx::query(
-        "DELETE FROM project_key_grants
-         WHERE project_id = $1
-           AND user_id NOT IN (SELECT user_id FROM project_memberships WHERE project_id = $1)",
-    )
-    .bind(project_id)
-    .execute(&mut *transaction)
-    .await?
-    .rows_affected();
+    let revoked = drop_stray_keys(&mut transaction, project_id).await?;
 
     let mut rotated = Vec::with_capacity(request.files.len());
     for file in &request.files {
@@ -125,6 +132,7 @@ pub async fn apply(
             "members_granted": request.grants.len(),
             "files_reencrypted": request.files.len(),
             "stale_grants_revoked": revoked,
+            "invitations_revoked": invitations_revoked,
         }),
     )
     .await?;
@@ -135,6 +143,7 @@ pub async fn apply(
         members_granted: request.grants.len(),
         files_reencrypted: request.files.len(),
         grants_revoked: revoked,
+        invitations_revoked,
         files: rotated,
     })
 }
@@ -143,8 +152,8 @@ fn validate_payload(request: &RotateRequest) -> Result<(), ApiError> {
     for grant in &request.grants {
         validate_wrapped_key(&grant.wrapped_key)?;
     }
+    // Filenames need no check here: they must equal the ones already stored.
     for file in &request.files {
-        validate_filename(&file.filename)?;
         if file.content.is_empty() || file.content.len() > MAX_ENCRYPTED_CONTENT {
             return Err(ApiError::BadRequest(
                 "invalid encrypted payload size".to_string(),

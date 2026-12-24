@@ -2,6 +2,7 @@
 //! and the identity public key a member publishes so colleagues can seal
 //! project keys to them.
 
+pub mod credentials;
 pub mod dto;
 pub mod profile;
 pub mod session;
@@ -17,8 +18,14 @@ use crate::{infra::rate_limit, state::AppState};
 
 /// Endpoints that accept credentials, held to the stricter auth rate limit.
 pub fn credential_routes(state: AppState) -> Router<AppState> {
+    // Each sign-up sends a mail and stores an account, so it has a limit of
+    // its own on top of the one below.
+    let signup = post(session::signup).layer(middleware::from_fn_with_state(
+        state.signup_limiter.clone(),
+        rate_limit::enforce,
+    ));
     Router::new()
-        .route("/auth/signup", post(session::signup))
+        .route("/auth/signup", signup)
         .route("/auth/login", post(session::login))
         .route("/auth/verify-email", post(session::verify_email))
         .route(

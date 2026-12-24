@@ -7,9 +7,11 @@
 
 pub mod dto;
 pub mod handlers;
+pub mod quota;
 pub mod service;
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{get, post},
     Router,
 };
@@ -18,7 +20,12 @@ use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/users/me/env", post(handlers::push).get(handlers::pull))
+        .route(
+            "/users/me/env",
+            post(handlers::push)
+                .layer(DefaultBodyLimit::max(service::MAX_PUSH_BODY))
+                .get(handlers::pull),
+        )
         .route("/projects/{project_id}/commits", get(handlers::history))
         .route(
             "/projects/{project_id}/commits/{commit_id}",

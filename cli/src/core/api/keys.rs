@@ -40,6 +40,10 @@ pub struct RotationResult {
     pub members_granted: usize,
     pub files_reencrypted: usize,
     pub grants_revoked: u64,
+    /// People whose open invitation carried the retired key and was closed.
+    /// Servers older than 0.6 leave those invitations open and useless.
+    #[serde(default)]
+    pub invitations_revoked: Vec<String>,
     /// The commit each file moved to. Servers older than 0.5 do not send it.
     #[serde(default)]
     pub files: Vec<RotatedCommit>,

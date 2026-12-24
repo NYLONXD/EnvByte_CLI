@@ -4,16 +4,17 @@ use axum::{
     extract::{Path, State},
     Json,
 };
-use chrono::Utc;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    db::{audit, models::Invitation},
+    db::audit,
     error::ApiError,
     features::{
+        env_files::quota,
         keys::wrapping::validate_wrapped_key,
+        members::invitations::{lock_project, revoke_for},
         projects::{
             dto::{
                 CreateProjectRequest, CreateProjectResponse, JoinRequest, JoinResponse,
@@ -36,6 +37,12 @@ pub async fn create(
     let project_id = Uuid::new_v4();
     let soft_token = Zeroizing::new(random_token(32));
     let mut transaction = state.pool.begin().await?;
+    quota::require_another_project(
+        &mut transaction,
+        user.id,
+        state.config.max_projects_per_owner,
+    )
+    .await?;
     sqlx::query("INSERT INTO projects (id, name, owner_id, key_version) VALUES ($1, $2, $3, 1)")
         .bind(project_id)
         .bind(&request.name)
@@ -114,67 +121,60 @@ pub async fn join(
     user: AuthUser,
     Json(request): Json<JoinRequest>,
 ) -> Result<Json<JoinResponse>, ApiError> {
-    if request.ott.len() < 32
-        || request.refresher_token.len() != 64
-        || request
-            .mac_address
-            .as_ref()
-            .is_some_and(|value| value.len() > 64)
-    {
+    if request.ott.len() < 32 || request.refresher_token.len() != 64 {
         return Err(ApiError::BadRequest(
             "invalid enrollment credentials".to_string(),
         ));
     }
     let token = Zeroizing::new(request.ott);
     let mut transaction = state.pool.begin().await?;
-    let invitation = sqlx::query_as::<_, Invitation>(
-        "SELECT i.id, i.project_id, i.user_id, i.email, i.expires_at, i.consumed_at
-         FROM project_invitations i
-         WHERE i.token_hash = $1
-         FOR UPDATE OF i",
+    let (invitation_id, project_id, invitee_id) = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
+        "SELECT id, project_id, user_id FROM project_invitations WHERE token_hash = $1",
     )
     .bind(hash_token(&token))
     .fetch_optional(&mut *transaction)
     .await?
     .ok_or(ApiError::Unauthorized)?;
-    if invitation.consumed_at.is_some() || invitation.expires_at <= Utc::now() {
-        return Err(ApiError::Unauthorized);
-    }
     // The invitation names one account. Holding the token is not proof of
     // being that account, so the caller must already be signed in as them.
-    if invitation.user_id != user.id {
+    if invitee_id != user.id {
         return Err(ApiError::Forbidden);
     }
-    let project = sqlx::query_as::<_, (String, String, i32)>(
-        "SELECT p.name, o.username, p.key_version FROM projects p
-         JOIN users o ON o.id = p.owner_id WHERE p.id = $1",
+    // Used up only once nobody else can be revoking it at the same moment.
+    let (project_name, key_version) = lock_project(&mut transaction, project_id).await?;
+    let email = sqlx::query_scalar::<_, String>(
+        "UPDATE project_invitations SET consumed_at = now()
+         WHERE id = $1 AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > now()
+         RETURNING email",
     )
-    .bind(invitation.project_id)
+    .bind(invitation_id)
     .fetch_optional(&mut *transaction)
     .await?
-    .ok_or_else(|| ApiError::NotFound("project not found".to_string()))?;
+    .ok_or(ApiError::Unauthorized)?;
+    // Another one left open would let them back in after being removed.
+    revoke_for(&mut transaction, project_id, user.id).await?;
+    let owner_username = sqlx::query_scalar::<_, String>(
+        "SELECT o.username FROM projects p JOIN users o ON o.id = p.owner_id WHERE p.id = $1",
+    )
+    .bind(project_id)
+    .fetch_one(&mut *transaction)
+    .await?;
     let soft_token = Zeroizing::new(random_token(32));
     sqlx::query(
         "INSERT INTO project_memberships (project_id, user_id, role) VALUES ($1, $2, 'member')
          ON CONFLICT (project_id, user_id) DO NOTHING",
     )
-    .bind(invitation.project_id)
-    .bind(invitation.user_id)
+    .bind(project_id)
+    .bind(user.id)
     .execute(&mut *transaction)
     .await?;
-    sqlx::query("UPDATE project_invitations SET consumed_at = now() WHERE id = $1")
-        .bind(invitation.id)
-        .execute(&mut *transaction)
-        .await?;
     sqlx::query(
-        "INSERT INTO device_sessions
-         (id, project_id, user_id, mac_address, refresher_hash, soft_token_hash)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO device_sessions (id, project_id, user_id, refresher_hash, soft_token_hash)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(Uuid::new_v4())
-    .bind(invitation.project_id)
-    .bind(invitation.user_id)
-    .bind(request.mac_address)
+    .bind(project_id)
+    .bind(user.id)
     .bind(hex::encode(Sha256::digest(
         request.refresher_token.as_bytes(),
     )))
@@ -183,20 +183,20 @@ pub async fn join(
     .await?;
     audit::record(
         &mut transaction,
-        Some(invitation.user_id),
-        Some(invitation.project_id),
+        Some(user.id),
+        Some(project_id),
         "collaborator.joined",
         "user",
-        Some(invitation.user_id),
-        serde_json::json!({ "email": invitation.email }),
+        Some(user.id),
+        serde_json::json!({ "email": email }),
     )
     .await?;
     transaction.commit().await?;
     Ok(Json(JoinResponse {
-        project_id: invitation.project_id,
-        project_name: project.0,
-        owner_username: project.1,
-        key_version: project.2,
+        project_id,
+        project_name,
+        owner_username,
+        key_version,
         soft_token: soft_token.to_string(),
     }))
 }

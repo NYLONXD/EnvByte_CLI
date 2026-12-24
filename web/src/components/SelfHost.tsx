@@ -22,7 +22,9 @@ export function SelfHost() {
             <code>
               <span className="text-term-muted"># on your server</span>
               {"\ngit clone " + REPO_URL}
-              {"\ncd EnvByte_CLI && cp .env.example .env"}
+              {"\ncd EnvByte_CLI"}
+              {'\necho "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> .env'}
+              {'\necho "ENVBYTE_JWT_SECRET=$(openssl rand -hex 32)" >> .env'}
               {"\ndocker compose up -d\n\n"}
               <span className="text-term-muted"># on every laptop</span>
               {"\nexport ENVBYTE_SERVER=https://envbyte.your-company.com"}

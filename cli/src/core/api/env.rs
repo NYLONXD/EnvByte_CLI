@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::api::client::{describe_error, send_json, Session};
+use crate::core::{
+    api::client::{describe_error, send_json, Session},
+    text::printable,
+};
 
 #[derive(Deserialize)]
 pub struct RemoteFile {
@@ -67,7 +70,10 @@ pub async fn push(session: &Session, request: &PushRequest<'_>) -> Result<Pushed
             return Ok(Pushed::Stale);
         }
         let message = value["error"].as_str().unwrap_or("conflict");
-        return Err(format!("Push failed (409 Conflict): {message}"));
+        return Err(format!(
+            "Push failed (409 Conflict): {}",
+            printable(message)
+        ));
     }
     if !response.status().is_success() {
         return Err(describe_error(response, "Push").await);

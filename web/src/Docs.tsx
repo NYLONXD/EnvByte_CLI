@@ -310,12 +310,15 @@ cargo install envbyte`}</Code>
                 [<C>envbyte login</C>, "Sign in on this computer"],
                 [<C>envbyte whoami</C>, "Show who you're signed in as"],
                 [<C>envbyte logout</C>, "Sign out on this computer"],
-                [<C>envbyte reset-password</C>, "Email yourself a code and choose a new password"],
+                [
+                  <C>envbyte reset-password</C>,
+                  "Email yourself a code and choose a new password. Signs you out on every computer",
+                ],
               ]}
             />
-            <Callout tone="warn">
-              Already use Envbyte on another computer? Read <a href="#second-computer">A second computer</a> before
-              you run <C>envbyte login</C> on a new one.
+            <Callout>
+              Already use Envbyte on another computer? <C>envbyte login</C> on a new one asks for the key from the
+              first. See <a href="#second-computer">A second computer</a>.
             </Callout>
           </Section>
 
@@ -341,7 +344,8 @@ envbyte push -m "first version"`}</Code>
             <Callout>
               The first time you use Envbyte, it creates a personal key for this computer at{" "}
               <C>~/.envbyte-identity</C>. It's what lets this computer open your projects. Back it up like an SSH key,
-              and never share it.
+              and never share it. If you lose it, a teammate can let you back in, but a project only you are in can't
+              be opened again.
             </Callout>
           </Section>
 
@@ -372,6 +376,10 @@ envbyte pull`}</Code>
               teammate runs <C>envbyte init</C> in their own copy of the project, because the link file isn't
               committed to git.
             </p>
+            <p>
+              Invited the wrong person? <C>envbyte members</C> lists everyone who hasn't joined yet, and{" "}
+              <C>envbyte remove &lt;user-id&gt;</C> takes the invitation back.
+            </p>
           </Section>
 
           <Section id="push-pull" title="Push and pull">
@@ -381,6 +389,10 @@ envbyte pull`}</Code>
             <p>
               Both take <C>-f &lt;file&gt;</C> to pick a file without being asked. Each push records a message, so
               history explains itself later.
+            </p>
+            <p>
+              A file has to be called <C>.env</C>, or <C>.env</C> plus an ending such as <C>.env.production</C> or{" "}
+              <C>.env-staging</C>, and be smaller than 1 MB.
             </p>
             <p>
               If your local file has no changes of its own, <C>pull</C> simply updates it. If it does, <C>pull</C>{" "}
@@ -472,7 +484,8 @@ envbyte rollback --local <id>`}</Code>
 envbyte role <user-id> viewer
 envbyte audit`}</Code>
             <p>
-              <C>envbyte audit</C> lists who pushed, rolled back, invited, removed and rotated, with dates.
+              <C>envbyte audit</C> lists who pushed, pulled, rolled back, invited, removed and rotated, with dates.
+              It also shows when a teammate's personal key was replaced.
             </p>
           </Section>
 
@@ -487,6 +500,16 @@ envbyte rotate`}</Code>
               <C>rotate -y</C> skips the question.
             </p>
             <p>The rest of the team doesn't need to do anything. Their next pull or push picks up the new key.</p>
+            <p>
+              <C>rotate</C> also lists the fingerprint of everyone's personal key. If one isn't the key you gave access
+              to before, it shows both and asks. That's normal when someone set up a new key, but it's also what a
+              stolen account looks like, so ask that person first. <C>envbyte identity</C> shows them their own
+              fingerprint.
+            </p>
+            <p>
+              Invitations nobody has used yet stop working after a rotation. <C>rotate</C> names them, so you can invite
+              those people again.
+            </p>
             <Callout tone="warn">
               Rotating protects what you push from now on. The person who left may have seen the actual values, so
               also change the passwords and API keys that matter, and push the new ones.
@@ -496,7 +519,7 @@ envbyte rotate`}</Code>
           <Section id="second-computer" title="A second computer">
             <p>
               Your access lives in the personal key on your first computer. To use the same account on another one,
-              take that key with you:
+              bring that key over:
             </p>
             <ol>
               <li>
@@ -504,9 +527,8 @@ envbyte rotate`}</Code>
                 a password.
               </li>
               <li>
-                On the new computer, store it in the <C>ENVBYTE_IDENTITY_KEY</C> environment variable, for example in
-                your shell profile on macOS and Linux, or in your user environment variables on Windows. Then open a
-                new terminal and run <C>envbyte login</C>.
+                On the new computer, run <C>envbyte login</C>. It notices that the key is missing and asks for it.
+                What you paste stays hidden.
               </li>
               <li>
                 Copy the <C>.envbyte</C> file from the project folder on your old computer into the same folder on the
@@ -514,14 +536,17 @@ envbyte rotate`}</Code>
                 contains no keys.
               </li>
             </ol>
-            <Code>{`# macOS and Linux: add this line to ~/.zshrc or ~/.bashrc
-export ENVBYTE_IDENTITY_KEY="<the key you exported>"`}</Code>
+            <p>Already signed in on the new computer? Import the key on its own:</p>
+            <Code>{`envbyte identity import`}</Code>
             <Callout tone="warn">
-              If you sign in on a new computer without doing this, Envbyte creates a new key for your account. The new
-              computer can't open your existing projects, and the old one loses access at the next key rotation. To
-              recover, ask an admin of each project to run <C>envbyte rotate</C>; your new computer can then read the
-              current files.
+              Don't put the key in <C>~/.zshrc</C> or another startup file, where every program you run could read it.
             </Callout>
+            <h3>If the first computer is gone</h3>
+            <p>
+              Sign in on the new one and run <C>envbyte identity replace</C>. It asks for your password and makes a new
+              key. Then ask an admin of each project to run <C>envbyte rotate</C>, which lets you back in. Nobody can do
+              that for a project only you are in, so keep a backup of <C>~/.envbyte-identity</C>.
+            </p>
           </Section>
 
           <Section id="commands" title="Commands">
@@ -533,7 +558,7 @@ export ENVBYTE_IDENTITY_KEY="<the key you exported>"`}</Code>
                 [<C>login</C>, "Sign in on this computer"],
                 [<C>logout</C>, "Sign out on this computer"],
                 [<C>whoami</C>, "Show the signed-in account"],
-                [<C>reset-password</C>, "Choose a new password"],
+                [<C>reset-password</C>, "Choose a new password and sign out everywhere"],
                 [<C>create &lt;name&gt;</C>, "Start a project in this folder"],
                 [<C>init</C>, "Join a project you were invited to"],
                 [<C>projects</C>, "List the projects you can reach"],
@@ -545,14 +570,16 @@ export ENVBYTE_IDENTITY_KEY="<the key you exported>"`}</Code>
                 [<C>rollback --address &lt;commit&gt;</C>, "Make an older version current for everyone"],
                 [<C>rollback --local &lt;id&gt;</C>, "Restore a local snapshot into .env"],
                 [<C>add &lt;email&gt;</C>, "Invite someone"],
-                [<C>members</C>, "List members, their roles and IDs"],
+                [<C>members</C>, "List members, their roles and IDs, and open invitations"],
                 [<C>role &lt;user-id&gt; &lt;role&gt;</C>, "Make someone an admin, member or viewer"],
-                [<C>remove &lt;user-id&gt;</C>, "Remove someone from the project"],
+                [<C>remove &lt;user-id&gt;</C>, "Remove someone, or take back their invitation"],
                 [<C>rotate [-y]</C>, "Give the project a new key, for current members only"],
                 [<C>status</C>, "Show what this folder is linked to and whether it works"],
                 [<C>audit</C>, "Show the project's audit log"],
                 [<C>identity</C>, "Show this computer's key fingerprint"],
                 [<C>identity export</C>, "Print this computer's key, for another computer"],
+                [<C>identity import</C>, "Use the key from your other computer on this one"],
+                [<C>identity replace</C>, "Replace your account's key with a new one"],
               ]}
             />
             <p>
@@ -570,6 +597,10 @@ export ENVBYTE_IDENTITY_KEY="<the key you exported>"`}</Code>
                 [<C>ENVBYTE_IDENTITY_FILE</C>, "Where your personal key is stored (default ~/.envbyte-identity)"],
               ]}
             />
+            <p>
+              Envbyte doesn't work in CI yet: a runner has no way to sign in by itself. Keep its secrets in your CI
+              provider's own secret store for now.
+            </p>
           </Section>
 
           <Section id="files" title="Files on your computer">
@@ -595,8 +626,9 @@ export ENVBYTE_IDENTITY_KEY="<the key you exported>"`}</Code>
             </p>
             <Code>{`git clone ${REPO_URL}
 cd EnvByte_CLI
-# set POSTGRES_PASSWORD and ENVBYTE_JWT_SECRET in .env
-cp .env.example .env
+# two random secrets; there are no defaults
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> .env
+echo "ENVBYTE_JWT_SECRET=$(openssl rand -hex 32)" >> .env
 docker compose up -d
 curl http://localhost:3030/health/ready`}</Code>
             <p>Before your team uses it:</p>
@@ -640,6 +672,12 @@ curl http://localhost:3030/health/ready`}</Code>
               You're not in a linked folder. Go to your project's folder, or link it with <C>envbyte create</C> or{" "}
               <C>envbyte init</C>.
             </p>
+            <h3>"You are signed in to ..., but this folder's .envbyte file points at ..."</h3>
+            <p>
+              The folder belongs to another Envbyte server, and nothing was sent there. If you don't know that address,
+              leave it alone: the file may have come with code you downloaded. If it's your team's own server, set{" "}
+              <C>ENVBYTE_SERVER</C> to it and run <C>envbyte login</C>.
+            </p>
             <h3>"... encrypted with project key version 1, but the project is on version 2"</h3>
             <p>
               The project's key was rotated and you don't have the new one. Run <C>envbyte status</C> to confirm, then
@@ -652,8 +690,8 @@ curl http://localhost:3030/health/ready`}</Code>
             </p>
             <h3>You lost your personal key</h3>
             <p>
-              Sign in again with <C>envbyte login</C>, which creates a new key, then ask an admin of each project to
-              run <C>envbyte rotate</C>. Versions pushed before that may stay unreadable to you.
+              Run <C>envbyte identity replace</C>, which makes a new key, then ask an admin of each project to run{" "}
+              <C>envbyte rotate</C>. Versions pushed before that may stay unreadable to you.
             </p>
             <p>
               Something else? <a href={`${REPO_URL}/issues`}>Open an issue on GitHub</a>.

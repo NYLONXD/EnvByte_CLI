@@ -10,6 +10,7 @@ pub mod rotation;
 pub mod wrapping;
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{get, post},
     Router,
 };
@@ -21,6 +22,6 @@ pub fn routes() -> Router<AppState> {
         .route("/projects/{project_id}/keys", get(handlers::grants))
         .route(
             "/projects/{project_id}/key-rotations",
-            post(handlers::rotate),
+            post(handlers::rotate).layer(DefaultBodyLimit::max(rotation::MAX_ROTATION_BODY)),
         )
 }

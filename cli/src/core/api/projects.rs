@@ -14,7 +14,6 @@ struct CreateRequest<'a> {
 pub struct CreatedProject {
     pub project_id: String,
     pub key_version: i32,
-    pub soft_token: String,
 }
 
 #[derive(Deserialize)]
@@ -30,7 +29,6 @@ pub struct ProjectSummary {
 struct JoinRequest<'a> {
     ott: &'a str,
     refresher_token: &'a str,
-    mac_address: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -39,7 +37,6 @@ pub struct JoinedProject {
     pub project_name: String,
     pub owner_username: String,
     pub key_version: i32,
-    pub soft_token: String,
 }
 
 pub async fn create(
@@ -77,13 +74,11 @@ pub async fn join(
     session: &Session,
     ott: &str,
     refresher_token: &str,
-    mac_address: Option<&str>,
 ) -> Result<JoinedProject, String> {
     send_json(
         session.post("/projects/join").json(&JoinRequest {
             ott,
             refresher_token,
-            mac_address,
         }),
         "Project join",
     )

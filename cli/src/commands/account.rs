@@ -4,14 +4,19 @@ use colored::Colorize;
 use zeroize::Zeroizing;
 
 use crate::{
-    commands::context::{access_token, ensure_identity_published},
+    commands::{
+        context::{account_session, device_identity, DeviceIdentity, KEY_ELSEWHERE_HELP},
+        identity::offer_import,
+    },
     core::{
         api::{
             accounts::{self, LoginRequest, SignupRequest},
-            client::server_url,
+            client::{normalize_server_url, server_url},
             Session,
         },
-        workspace::{global_auth, project_config},
+        crypto::identity::fingerprint_of,
+        text::printable,
+        workspace::global_auth::{self, GlobalAuth},
     },
     ui,
 };
@@ -102,13 +107,10 @@ async fn complete_verification(server: &str, email: &str) -> Result<(), String> 
     bar.finish_and_clear();
     let auth = auth?;
 
-    store_session(email, &auth)?;
+    store_session(server, &auth)?;
     let session = Session::new(server, auth.token)?;
-    let identity = ensure_identity_published(&session).await?;
-
     ui::success(&format!("Email verified; signed in as {}.", email.cyan()));
-    ui::field("Identity", &identity.fingerprint());
-    Ok(())
+    settle_identity(&session).await
 }
 
 pub async fn login() -> Result<(), String> {
@@ -141,24 +143,43 @@ pub async fn login() -> Result<(), String> {
         }
     })?;
 
-    store_session(&email, &auth)?;
+    store_session(&server, &auth)?;
     let session = Session::new(&server, auth.token)?;
-    // Publishing on every sign-in means a new machine becomes invitable at
-    // once, instead of failing later with a confusing "no identity key".
-    let identity = ensure_identity_published(&session).await?;
-
     ui::success(&format!("Signed in as {}.", email.cyan()));
-    ui::field("Identity", &identity.fingerprint());
-    Ok(())
+    settle_identity(&session).await
+}
+
+/// Leaves this device with a usable identity key, or says how to get one.
+///
+/// A first device publishes a new key at once, so its owner can be invited
+/// straight away. On a second one the key is somewhere else already, and
+/// publishing another would lock them out of the first.
+async fn settle_identity(session: &Session) -> Result<(), String> {
+    match device_identity(session).await? {
+        DeviceIdentity::Ready(identity) => {
+            ui::field("Identity", &identity.fingerprint());
+            Ok(())
+        }
+        DeviceIdentity::Elsewhere { published } => {
+            println!();
+            ui::warn(&format!(
+                "Your account's identity key ({}) is on another computer.",
+                fingerprint_of(&published)?
+            ));
+            ui::note("This one needs a copy of it to open your projects.");
+            if offer_import(session, &published).await? {
+                return Ok(());
+            }
+            println!("{KEY_ELSEWHERE_HELP}");
+            Ok(())
+        }
+    }
 }
 
 pub async fn logout() -> Result<(), String> {
     let auth = global_auth::load()?;
-    if let Some(refresh_token) = auth.refresh_token {
-        let server = project_config::load()
-            .map(|config| config.server_url)
-            .unwrap_or_else(|_| server_url());
-        if let Err(error) = accounts::logout(&server, &refresh_token).await {
+    if let Some(refresh_token) = &auth.refresh_token {
+        if let Err(error) = accounts::logout(&auth.issuer(), refresh_token).await {
             ui::warn(&format!("Could not revoke the remote session: {error}"));
         }
     }
@@ -192,33 +213,30 @@ pub async fn reset_password() -> Result<(), String> {
     Ok(())
 }
 
-/// Shows who the local session belongs to, without contacting the server.
+/// Shows who this device is signed in as, and where.
 pub async fn whoami() -> Result<(), String> {
-    let server = project_config::load()
-        .map(|config| config.server_url)
-        .unwrap_or_else(|_| server_url());
-    let token = access_token(&server, None).await?;
-    let session = Session::new(&server, token)?;
+    let session = account_session().await?;
     let profile = accounts::me(&session).await?;
-    ui::field("Username", &profile.username);
-    ui::field("Email", &profile.email);
+    ui::field("Username", &printable(&profile.username));
+    ui::field("Email", &printable(&profile.email));
+    ui::field("Server", &session.server);
     match profile.public_key.as_deref() {
-        Some(key) => ui::field(
-            "Identity",
-            &crate::core::crypto::identity::fingerprint_of(key)?,
-        ),
+        Some(key) => ui::field("Identity", &fingerprint_of(key)?),
         None => ui::warn("No identity key published. Run `envbyte login` to publish one."),
     }
     Ok(())
 }
 
-fn store_session(email: &str, auth: &accounts::AuthResponse) -> Result<(), String> {
-    let mut stored = global_auth::load().unwrap_or_default();
-    stored.email = Some(email.to_string());
-    stored.auth_token = Some(auth.token.clone());
-    stored.user_id = Some(auth.user_id.clone());
-    stored.refresh_token = auth.refresh_token.clone();
-    global_auth::save(&stored)
+/// Replaces whatever session was stored, so nothing about one account or
+/// server carries over to the next.
+fn store_session(server: &str, auth: &accounts::AuthResponse) -> Result<(), String> {
+    global_auth::save(&GlobalAuth {
+        server: Some(normalize_server_url(server)?),
+        email: Some(auth.email.clone()),
+        auth_token: Some(auth.token.clone()),
+        user_id: Some(auth.user_id.clone()),
+        refresh_token: auth.refresh_token.clone(),
+    })
 }
 
 fn validate_email(email: &str) -> Result<(), String> {

@@ -28,12 +28,11 @@ pub struct ProjectSummary {
     pub key_version: i32,
 }
 
+/// Clients before 0.6 also send the device's MAC address. It is ignored.
 #[derive(Deserialize)]
 pub struct JoinRequest {
     pub ott: String,
     pub refresher_token: String,
-    #[serde(default)]
-    pub mac_address: Option<String>,
 }
 
 /// Deliberately carries no account credentials. An invitation proves that the

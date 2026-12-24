@@ -1,10 +1,14 @@
+# Reads its settings from .env in this folder. The two secrets have no default
+# on purpose: one that is written here is one that anybody can look up, and the
+# JWT secret alone is enough to sign in as any user. README.md has a command
+# that writes a .env with random ones.
 services:
   postgres:
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: envbyte
       POSTGRES_USER: envbyte
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-envbyte-local-change-me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?add it to .env, see README.md}
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
@@ -21,11 +25,28 @@ services:
       context: .
       dockerfile: server/Dockerfile
     environment:
-      ENVBYTE_ENV: development
+      ENVBYTE_ENV: ${ENVBYTE_ENV:-development}
       ENVBYTE_BIND: 0.0.0.0:3030
-      DATABASE_URL: postgres://envbyte:${POSTGRES_PASSWORD:-envbyte-local-change-me}@postgres:5432/envbyte
-      ENVBYTE_JWT_SECRET: ${ENVBYTE_JWT_SECRET:-local-development-secret-change-before-production}
+      DATABASE_URL: postgres://envbyte:${POSTGRES_PASSWORD}@postgres:5432/envbyte
+      ENVBYTE_JWT_SECRET: ${ENVBYTE_JWT_SECRET:?add it to .env, see README.md}
+      ENVBYTE_TRUSTED_PROXY_HOPS: ${ENVBYTE_TRUSTED_PROXY_HOPS:-0}
+      # Passed on if .env sets them. server/README.md lists the defaults.
+      ENVBYTE_PUBLIC_CLI_URL:
+      ENVBYTE_RATE_LIMIT_PER_MINUTE:
+      ENVBYTE_AUTH_RATE_LIMIT_PER_MINUTE:
+      ENVBYTE_SIGNUPS_PER_HOUR:
+      ENVBYTE_FAILED_LOGINS_PER_ACCOUNT:
+      ENVBYTE_WRITES_PER_HOUR:
+      ENVBYTE_INVITATIONS_PER_HOUR:
+      ENVBYTE_MAX_PROJECTS:
+      ENVBYTE_MAX_STORAGE_MB:
       ENVBYTE_EMAIL_MODE: ${ENVBYTE_EMAIL_MODE:-log}
+      # Only read when ENVBYTE_EMAIL_MODE is smtp.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
       RUST_LOG: ${RUST_LOG:-envbyte_server=info,tower_http=info}
     ports:
       - "127.0.0.1:3030:3030"

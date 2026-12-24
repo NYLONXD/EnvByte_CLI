@@ -35,7 +35,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -97,13 +97,24 @@ jobs:
     env:
       DATABASE_URL: postgres://envbyte:envbyte-test-password@localhost:5432/envbyte_test
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked
+      # Builds the crate exactly as crates.io will serve it. Done here, because
+      # the job that publishes it has the right to publish and should not run
+      # the build scripts of every dependency.
+      - run: cargo package -p envbyte --locked
+
+  audit:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/audit.yml
 
   build:
-    needs: [plan, verify]
+    needs: [plan, verify, audit]
     strategy:
       fail-fast: false
       matrix:
@@ -123,11 +134,12 @@ jobs:
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -177,7 +189,7 @@ jobs:
           sha256sum "$name.zip" > "$name.zip.sha256"
           sha256sum envbyte.msi > envbyte.msi.sha256
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: envbyte-${{ matrix.target }}
           path: |
@@ -199,8 +211,8 @@ jobs:
     needs: [plan, build]
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: envbyte-*-apple-darwin
           path: artifacts
@@ -247,7 +259,7 @@ jobs:
           lipo "$(find expanded -path '*usr/local/bin/envbyte' -type f)" -verify_arch x86_64 arm64
           shasum -a 256 envbyte.pkg > envbyte.pkg.sha256
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: envbyte-macos-pkg
           path: |
@@ -255,20 +267,24 @@ jobs:
             envbyte.pkg.sha256
           if-no-files-found: error
 
+  # Everything that publishes waits for this job, so one approval covers a
+  # whole release. The approval itself is a GitHub setting; see
+  # "Approving a release" in packaging/README.md.
   release:
     needs: [plan, build, macos-pkg]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write # creates the tag and the release
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
       - name: Publish the GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
           target_commitish: ${{ github.sha }}
@@ -287,7 +303,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # A version published by hand (the very first one has to be, before
       # Trusted Publishing can be configured) must not fail the release.
       - name: Check whether this version is already on crates.io
@@ -297,12 +313,15 @@ jobs:
             -A "envbyte-release (https://github.com/${{ github.repository }})" \
             "https://crates.io/api/v1/crates/envbyte/${{ needs.plan.outputs.version }}")
           echo "exists=$([ "$status" = 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: steps.published.outputs.exists != 'true'
-      - uses: rust-lang/crates-io-auth-action@v1
+        with:
+          toolchain: stable
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         if: steps.published.outputs.exists != 'true'
         id: auth
-      - run: cargo publish -p envbyte --locked
+      # `verify` has already built this package.
+      - run: cargo publish -p envbyte --locked --no-verify
         if: steps.published.outputs.exists != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -323,14 +342,14 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
       # No registry-url: it writes a placeholder token into .npmrc, and the
       # login here is the OIDC exchange npm performs on its own.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       # Trusted Publishing needs npm 11.5.1 or newer; Node 22 ships npm 10.
@@ -358,8 +377,8 @@ jobs:
     if: vars.PUBLISH_TAPS == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
@@ -393,7 +412,7 @@ jobs:
     if: vars.PUBLISH_WINGET == 'true'
     runs-on: windows-latest
     steps:
-      - uses: vedantmgoyal9/winget-releaser@v2
+      - uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: Envbyte.Envbyte
           release-tag: ${{ needs.plan.outputs.tag }}
@@ -401,21 +420,20 @@ jobs:
           token: ${{ secrets.WINGET_TOKEN }}
 
   container:
-    needs: [plan, verify]
-    if: needs.plan.outputs.publish == 'true'
+    needs: [plan, release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
+      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         id: meta
         with:
           # Image names must be lowercase, which the repository name is not.
@@ -423,7 +441,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}},value=${{ needs.plan.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.plan.outputs.tag }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: server/Dockerfile

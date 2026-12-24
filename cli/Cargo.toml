@@ -49,7 +49,7 @@ argon2 = "0.5"
 
 # X25519 identity keys: the project data key is sealed to each member's public
 # key, so it never has to be shared out of band
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 # Derives the wrapping key from an X25519 shared secret
 hkdf = "0.12"

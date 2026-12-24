@@ -39,7 +39,6 @@ pub struct SignupResponse {
 
 #[derive(Deserialize)]
 pub struct Profile {
-    #[allow(dead_code)]
     pub id: String,
     pub username: String,
     pub email: String,
@@ -132,13 +131,29 @@ pub async fn me(session: &Session) -> Result<Profile, String> {
 }
 
 /// Publishes this device's identity public key so colleagues can seal project
-/// keys to it.
+/// keys to it. The server refuses if the account already has a different one.
 pub async fn publish_identity_key(session: &Session, public_key: &str) -> Result<(), String> {
     send(
         session
             .put("/users/me/key")
             .json(&serde_json::json!({ "public_key": public_key })),
         "Identity key publication",
+    )
+    .await
+}
+
+/// Replaces the account's identity key. Colleagues seal project keys to
+/// whatever is published, so this asks for the password and not only a session.
+pub async fn replace_identity_key(
+    session: &Session,
+    public_key: &str,
+    password: &str,
+) -> Result<(), String> {
+    send(
+        session
+            .put("/users/me/key")
+            .json(&serde_json::json!({ "public_key": public_key, "password": password })),
+        "Identity key replacement",
     )
     .await
 }

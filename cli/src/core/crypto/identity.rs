@@ -5,7 +5,7 @@
 //! The secret half never leaves the device and is as sensitive as an SSH
 //! private key.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rand::RngCore;
@@ -92,31 +92,47 @@ pub fn identity_path() -> PathBuf {
     home.join(IDENTITY_FILE)
 }
 
-/// Loads the identity, creating one on first use.
+/// Loads this device's identity, if it has one.
 ///
-/// Returns whether a key was just created, so the caller can tell the user to
-/// back it up rather than silently producing one they do not know exists.
-pub fn load_or_create() -> Result<(Identity, bool), String> {
+/// It never creates one. A key made here and published would replace the one
+/// the account already uses, which locks its owner out on their other computer.
+pub fn load() -> Result<Option<Identity>, String> {
     if let Some(identity) = from_environment()? {
-        return Ok((identity, false));
+        return Ok(Some(identity));
     }
-    let path = identity_path();
-    if path.exists() {
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-        let stored: StoredIdentity = serde_json::from_str(&raw)
-            .map_err(|e| format!("Corrupt identity file {}: {e}", path.display()))?;
-        if stored.version != 1 || stored.algorithm != "X25519" {
-            return Err(format!(
-                "Unsupported identity format in {}. This CLI understands version 1 X25519 keys.",
-                path.display()
-            ));
-        }
-        return Ok((decode_identity(&stored.secret_key)?, false));
-    }
+    read_file(&identity_path())
+}
+
+/// Creates and stores an identity, for an account that has none anywhere.
+pub fn create() -> Result<Identity, String> {
     let identity = Identity::generate();
-    save(&identity)?;
-    Ok((identity, true))
+    stage(&identity)?.activate()?;
+    Ok(identity)
+}
+
+/// Whether `ENVBYTE_IDENTITY_KEY` supplies the key, in which case the file on
+/// disk is not used.
+pub fn supplied_by_environment() -> bool {
+    std::env::var_os(IDENTITY_ENV).is_some()
+}
+
+fn read_file(path: &Path) -> Result<Option<Identity>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?,
+    );
+    let stored: StoredIdentity = serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt identity file {}: {e}", path.display()))?;
+    if stored.version != 1 || stored.algorithm != "X25519" {
+        return Err(format!(
+            "Unsupported identity format in {}. This CLI understands version 1 X25519 keys.",
+            path.display()
+        ));
+    }
+    decode_identity(&stored.secret_key).map(Some)
 }
 
 /// Reads an identity supplied through the environment, for CI runners that
@@ -147,7 +163,27 @@ fn decode_identity(encoded: &str) -> Result<Identity, String> {
     Ok(Identity { secret })
 }
 
-pub fn save(identity: &Identity) -> Result<(), String> {
+/// Reads a key printed by `envbyte identity export`.
+pub fn parse_secret(encoded: &str) -> Result<Identity, String> {
+    decode_identity(encoded.trim())
+}
+
+/// A key that is safely on disk but not in use yet.
+///
+/// Replacing a key takes two steps, storing it here and publishing it, and
+/// either can fail. Writing it first means a published key always exists on
+/// disk; switching over last means a refused one never displaces the old key.
+#[must_use]
+pub struct StagedIdentity {
+    staged: PathBuf,
+    destination: PathBuf,
+}
+
+pub fn stage(identity: &Identity) -> Result<StagedIdentity, String> {
+    stage_at(identity, identity_path())
+}
+
+fn stage_at(identity: &Identity, destination: PathBuf) -> Result<StagedIdentity, String> {
     let stored = StoredIdentity {
         version: 1,
         algorithm: "X25519".to_string(),
@@ -159,7 +195,61 @@ pub fn save(identity: &Identity) -> Result<(), String> {
         serde_json::to_string_pretty(&stored)
             .map_err(|e| format!("Could not serialize identity: {e}"))?,
     );
-    secure_atomic_write(&identity_path(), raw.as_bytes())
+    let staged = with_suffix(&destination, "new");
+    // Left by a run that was cut off, possibly after publishing it.
+    if staged.exists() {
+        std::fs::rename(&staged, aside(&destination))
+            .map_err(|e| format!("Could not move {} aside: {e}", staged.display()))?;
+    }
+    secure_atomic_write(&staged, raw.as_bytes())?;
+    Ok(StagedIdentity {
+        staged,
+        destination,
+    })
+}
+
+impl StagedIdentity {
+    /// Makes this the device's key. A key already there is moved aside, never
+    /// destroyed: projects may still be sealed to it, and there may be no
+    /// other copy. Returns where it went.
+    pub fn activate(self) -> Result<Option<PathBuf>, String> {
+        let mut set_aside = None;
+        if self.destination.exists() {
+            let backup = aside(&self.destination);
+            std::fs::rename(&self.destination, &backup).map_err(|e| {
+                format!(
+                    "Could not move the previous key out of the way: {e}. The new one is in {}.",
+                    self.staged.display()
+                )
+            })?;
+            set_aside = Some(backup);
+        }
+        std::fs::rename(&self.staged, &self.destination).map_err(|e| {
+            format!(
+                "Could not put the new key in place: {e}. It is in {}.",
+                self.staged.display()
+            )
+        })?;
+        Ok(set_aside)
+    }
+
+    /// Drops a key that was never published.
+    pub fn discard(self) {
+        let _ = std::fs::remove_file(&self.staged);
+    }
+}
+
+/// A name for a key that is no longer in use.
+fn aside(path: &Path) -> PathBuf {
+    let time = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
+    with_suffix(path, &format!("old-{time}"))
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".");
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 /// Exports the secret half, for copying an identity to another machine or into
@@ -172,6 +262,14 @@ pub fn export_secret(identity: &Identity) -> Zeroizing<String> {
 mod tests {
     use super::*;
 
+    /// People compare these by eye, so the server and every version of the CLI
+    /// must show the same key the same way. The server has the same test.
+    #[test]
+    fn a_fingerprint_never_changes_its_form() {
+        let key = BASE64.encode([7u8; 32]);
+        assert_eq!(fingerprint_of(&key).unwrap(), "4bb0-6f8e-4e3a-7715");
+    }
+
     #[test]
     fn round_trips_through_its_encoded_form() {
         let identity = Identity::generate();
@@ -181,6 +279,63 @@ mod tests {
             identity.public_key().as_bytes(),
             restored.public_key().as_bytes()
         );
+    }
+
+    fn scratch() -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("envbyte-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn a_replaced_key_is_kept_beside_the_new_one() {
+        let directory = scratch();
+        let path = directory.join("identity");
+        let first = Identity::generate();
+        assert_eq!(
+            stage_at(&first, path.clone()).unwrap().activate().unwrap(),
+            None
+        );
+
+        let second = Identity::generate();
+        let backup = stage_at(&second, path.clone())
+            .unwrap()
+            .activate()
+            .unwrap()
+            .expect("the first key is set aside");
+        let public = |path: &Path| read_file(path).unwrap().unwrap().public_key_base64();
+        assert_eq!(public(&path), second.public_key_base64());
+        assert_eq!(public(&backup), first.public_key_base64());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_refused_replacement_leaves_the_old_key_in_use() {
+        let directory = scratch();
+        let path = directory.join("identity");
+        let original = Identity::generate();
+        stage_at(&original, path.clone())
+            .unwrap()
+            .activate()
+            .unwrap();
+        stage_at(&Identity::generate(), path.clone())
+            .unwrap()
+            .discard();
+        assert_eq!(
+            read_file(&path).unwrap().unwrap().public_key_base64(),
+            original.public_key_base64()
+        );
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_missing_key_is_reported_not_created() {
+        let directory = scratch();
+        let path = directory.join("identity");
+        assert!(read_file(&path).unwrap().is_none());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

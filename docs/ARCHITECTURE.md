@@ -25,21 +25,21 @@ stops any one file from becoming the file nobody wants to open.
 server/src/
 ├── app.rs          router assembly — the whole URL surface, readable at once
 ├── config.rs       environment parsing, with production guardrails
-├── state.rs        what every handler gets: pool, config, mailer, limiters
+├── state.rs        what every handler gets: pool, config, mailer, account limits
 ├── error.rs        ApiError → HTTP status, in one place
 │
 ├── features/       one folder per capability
 │   ├── accounts/   signup, sign-in, recovery, profile, identity key
 │   ├── projects/   create, list, join, rollback
-│   ├── members/    invite, roles, removal, key-grant status
+│   ├── members/    roles, removal, key-grant status; invitations.rs
 │   ├── keys/       data-key grants and rotation
-│   ├── env_files/  push, pull, history
+│   ├── env_files/  push, pull, history; quota.rs, the storage limit
 │   ├── audit/      reading the trail
 │   └── health.rs   liveness and readiness
 │
 ├── security/       session.rs, password.rs, tokens.rs, permissions.rs
 ├── db/             models.rs (row types), audit.rs (the audit recorder)
-└── infra/          email.rs, rate_limit.rs
+└── infra/          email.rs, rate_limit.rs (per address), throttle.rs (the counter)
 ```
 
 Inside a feature:
@@ -77,20 +77,21 @@ cli/src/
 │   ├── sync.rs     push, pull
 │   ├── members.rs  add, members, remove, role
 │   ├── rotate.rs   rotate
-│   ├── identity.rs identity show/publish/export/replace
+│   ├── identity.rs identity show/publish/export/import/replace
 │   └── ...         snapshot, history, rollback, status, audit
 │
 ├── core/           no terminal I/O, therefore directly testable
 │   ├── crypto/     identity.rs, sealing.rs, envelope.rs, keyring.rs
 │   ├── api/        client.rs + one module per resource
-│   ├── workspace/  project_config.rs, global_auth.rs, commit_log.rs, paths.rs
+│   ├── workspace/  project_config.rs, global_auth.rs, commit_log.rs, gitignore.rs, paths.rs
 │   ├── env_files.rs
+│   ├── text.rs     makes text from a server or a file safe to print
 │   └── device.rs
 │
 └── ui/             every prompt, spinner and line of output
 ```
 
-`core` never prints and never prompts. That is why 50 unit tests run in under a
+`core` never prints and never prompts. That is why its unit tests run in under a
 second with no server and no terminal.
 
 `commands` is glue: gather input, call `core`, print through `ui`. If a command
@@ -124,18 +125,42 @@ project data key        32 random bytes, one version per rotation
 The server sees: sealed keys it cannot open, ciphertext it cannot read, and
 metadata (filenames, sizes, timestamps, who did what).
 
+## Where a session may go
+
+A command needs a server address, and a folder's `.envbyte` names one. That file
+can arrive inside somebody else's repository, so it never decides where a token
+is sent. `~/.envbyte-auth` records the server that issued the session, and
+`commands/context.rs` refuses a folder that names another one. Every command
+that uses a stored session gets it from there, never from the folder's address
+directly.
+
+## Whose key is it
+
+The server says which identity key belongs to whom, so a stolen account or a
+hostile server could pass off its own. Two checks sit in the way:
+
+- Replacing a published key takes the account's password, shows in the audit log
+  of every project the account is in, and is mailed to its owner
+  (`features/accounts/profile.rs`).
+- `.envbyte` remembers the fingerprint of everyone this folder has sealed a key
+  to (`known_keys`). `envbyte add` and `envbyte rotate` stop and ask when one is
+  different, and `rotate -y` refuses.
+
+[`SECURITY.md`](../SECURITY.md) says what this does not catch.
+
 ## Rotation
 
 The one flow worth reading end to end, because it is what makes offboarding
 real.
 
-1. `envbyte remove <user>` — deletes that member's sealed keys server-side and
-   revokes their device sessions. **They may still hold the key they already
-   opened.** The response says so.
+1. `envbyte remove <user>` — deletes that member's sealed keys server-side,
+   revokes their device sessions, and closes invitations sent to them or by them.
+   **They may still hold the key they already opened.** The response says so.
 2. `envbyte rotate` —
    - fetches members, files and the current key version;
    - refuses to start if any member has no published identity key, rather than
      silently locking them out;
+   - shows every fingerprint it will seal to, and asks about any that changed;
    - decrypts every file locally, mints a new data key, re-encrypts everything;
    - seals the new key once per remaining member;
    - sends all of it in **one** request.
@@ -143,8 +168,17 @@ real.
    and rejects it unless it covers **every** current member and **every** stored
    file. A partial rotation is worse than none: a missing grant locks out a
    colleague, a missing file stays readable with the retired key.
-4. Grants belonging to people who have left are deleted at every version.
-   Earlier versions held by current members are kept, so history stays readable.
+4. Grants belonging to people who have left are deleted at every version, and
+   open invitations are closed, because they carry the retired key. Earlier
+   versions held by current members are kept, so history stays readable.
+
+Joining, inviting, removing and rotating all lock the project's row first
+(`features/members/invitations.rs`). Without that, an invitation could be used
+at the very moment it is being revoked, and both would succeed.
+
+Rolling back to a version from before a rotation would undo it, so the server
+refuses. `commands/rollback.rs` decrypts such a version and pushes it again under
+the current key.
 
 After a rotation, a client still holding the old key gets a `409` on push naming
 both versions, instead of overwriting a file the team can no longer read. The
@@ -195,6 +229,7 @@ Wherever a name is shown to a human, it is shown as `owner/project`.
 | `cli/src/**` unit tests | crypto round-trips, tamper detection, key-version binding, file-format compatibility, validation |
 | `server/src/**` unit tests | validation, password hashing, rate limiting, token handling |
 | `server/tests/api.rs` | the real router over a real Postgres: invite→join→pull, per-owner names, rotation, partial-rotation refusal |
+| `server/tests/security.rs` | one test per security problem that was found and fixed: sessions after a reset, invitations after a removal, limits, key replacement, simultaneous requests |
 
 `server/tests/harness/mod.rs` builds accounts and projects, so a new API test is
 a few lines rather than a page of setup.

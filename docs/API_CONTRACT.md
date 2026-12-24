@@ -1,6 +1,6 @@
 # Envbyte API contract
 
-This document describes the server interface consumed by CLI v0.3. All request and response bodies are JSON. Remote deployments must use HTTPS.
+This document describes the server interface consumed by the CLI. All request and response bodies are JSON. Remote deployments must use HTTPS.
 
 ## Common behavior
 
@@ -9,6 +9,8 @@ This document describes the server interface consumed by CLI v0.3. All request a
 - The server must enforce account and project authorization rather than trusting client-supplied IDs.
 - Unknown JSON fields should be ignored to preserve forward compatibility.
 - IDs are opaque strings.
+- Going over a limit returns `429` with `Retry-After`. Requests are limited per address, changes per account; [`server/README.md`](../server/README.md) lists the limits. `503` means the server is busy with other sign-ins and the request can simply be repeated.
+- `401` outside `/auth` means the session is no longer accepted, and the client has to sign in again.
 
 ## Authentication
 
@@ -22,7 +24,7 @@ Request: `{ "email", "token" }`. Consumes the verification token and returns the
 
 ### `POST /auth/login`
 
-Request: `{ "email", "password" }`.
+Request: `{ "email", "password" }`. Wrong passwords are counted per account wherever they come from, and too many return `429`. Resetting the password clears the count.
 
 Login and email verification return `{ "token", "refresh_token", "user_id", "username", "email" }`.
 
@@ -40,7 +42,7 @@ Request: `{ "email" }`. Always returns a generic success response and emails a s
 
 ### `POST /auth/reset-password`
 
-Request: `{ "email", "token", "password" }`. Consumes the reset token, replaces the password hash, and revokes every existing refresh session for the account.
+Request: `{ "email", "token", "password" }`. Consumes the reset token, replaces the password hash, and ends every session of the account at once: refresh tokens are revoked, and access tokens issued before are refused.
 
 ### `GET /users/me`
 
@@ -49,13 +51,23 @@ until the client publishes one.
 
 ### `PUT /users/me/key`
 
-Authenticated. Request: `{ "public_key" }` - a base64 32-byte X25519 key.
-Publishes the caller's identity public key so collaborators can seal project
-keys to it. The key is public by design. Replacing it does not revoke existing
-grants, which were sealed to the previous key and can no longer be opened; an
-admin re-grants afterwards.
+Authenticated. Request: `{ "public_key", "password" }` - a base64 32-byte X25519
+key, and the account's password if it replaces another key. Publishes the
+caller's identity public key so collaborators can seal project keys to it. The
+key is public by design.
 
-Returns `{ "ok": true, "changed": <bool>, "replaced_existing": <bool> }`.
+Replacing a key is the most valuable thing a stolen session could do, because
+the next rotation seals every project to it. So without `password` a different
+key is refused with `409`, a wrong password returns `400`, and a replacement is
+recorded in the audit log of every project the account is in and mailed to its
+owner. Clients older than 0.6 send no password and so can only publish the first
+key.
+
+Replacing it does not revoke existing grants, which were sealed to the previous
+key; an admin re-grants afterwards.
+
+Returns `{ "ok": true, "changed": <bool>, "replaced_existing": <bool> }`, the
+last only if something changed.
 
 ## Projects
 
@@ -70,7 +82,8 @@ key version 1.
 
 Project names are unique **per owner**, not across the installation. A duplicate
 under the same owner returns `409 Conflict`; the same name under a different
-owner is accepted.
+owner is accepted. `409` is also the answer once the caller owns as many projects
+as the server allows.
 
 ### `GET /projects`
 
@@ -80,9 +93,13 @@ required to display a name unambiguously, since names are scoped per owner.
 
 ### `POST /projects/join`
 
-Authenticated. Request: `{ "ott", "refresher_token", "mac_address" }`, where
-`mac_address` is optional. Atomically consumes the OTT and returns
+Authenticated. Request: `{ "ott", "refresher_token" }`. Atomically consumes the
+OTT, closes any other open invitation the caller has for the project, and returns
 `{ "project_id", "project_name", "owner_username", "key_version", "soft_token" }`.
+
+`refresher_token` (64 characters) and `soft_token` are kept for clients older
+than 0.6 and are not used for anything. Those clients may also send
+`mac_address`, which is ignored and not stored.
 
 The project is identified by the invitation alone. It must not be named in the
 path: doing so made project names a globally probeable namespace, and nothing
@@ -102,13 +119,21 @@ learn whether an address is registered by attempting the invite itself.
 
 ### `POST /projects/{project_id}/collaborators`
 
-Owner/admin operation. Request: `{ "email", "wrapped_key" }`, where
-`wrapped_key` is the project's **current** data key sealed to the invitee's
-published identity key.
+Owner/admin operation. Request: `{ "email", "wrapped_key", "key_version" }`,
+where `wrapped_key` is the project's **current** data key sealed to the invitee's
+published identity key, and `key_version` says which version that was. If the
+project has been rotated since, the invitation is refused with `409`. Clients
+older than 0.6 omit `key_version` and skip this check.
 
 The invitation and the key grant are written in one transaction: an invitee who
-can join but cannot decrypt is a worse outcome than a failed invite. Returns
+can join but cannot decrypt is a worse outcome than a failed invite. A new
+invitation replaces any earlier one to the same person. Returns
 `{ "ok": true, "expires_in_hours" }`.
+
+### `GET /projects/{project_id}/invitations`
+
+Owner/admin operation. Returns the invitations that could still be used, as
+`{ "user_id", "username", "email", "invited_by", "created_at", "expires_at" }`.
 
 ### `GET /projects/{project_id}/collaborators`
 
@@ -129,12 +154,18 @@ Owner/admin operation with `{ "role": "admin|member|viewer" }`. Only owners can 
 ### `DELETE /projects/{project_id}/collaborators/{user_id}`
 
 Owner/admin operation. Removes membership, deletes every sealed key held by that
-user for the project, and revokes their project device sessions. Owners cannot
-be removed through this endpoint.
+user for the project, and revokes their project device sessions. It also closes
+every open invitation that was sent to them or by them, since each is a way back
+in. Owners cannot be removed through this endpoint.
 
-Returns `{ "ok": true, "rotation_required": true, "detail" }`. Removal cannot
+Returns `{ "ok": true, "rotation_required": true, "invitations_revoked", "detail" }`,
+where `invitations_revoked` lists the addresses they had invited. Removal cannot
 unlearn a data key the member already opened, so the response always points at a
 rotation.
+
+For someone who was invited and has not joined, it takes the invitation back and
+returns `{ "ok": true, "rotation_required": false, "invitation_revoked": true }`:
+they never held a key. `404` if the user is neither a member nor invited.
 
 ## Project keys
 
@@ -175,9 +206,14 @@ omit the field and skip this check.
 On success it increments the project's `key_version`, inserts the new grants,
 deletes every grant belonging to a non-member at every version, writes a new
 version of each file at the new key version, and records an audit event.
+Open invitations are closed, because they carry the retired key.
 Returns `{ "key_version", "members_granted", "files_reencrypted",
-"grants_revoked", "files": [{ "filename", "commit_id" }] }`, the last naming
-the commit each file now sits at.
+"grants_revoked", "invitations_revoked", "files": [{ "filename", "commit_id" }] }`.
+`invitations_revoked` lists the addresses to invite again, and `files` names the
+commit each file now sits at.
+
+The request may be up to 20 MiB, and a rotation may take a project's owner to
+twice the usual storage limit.
 
 Earlier key versions held by current members are retained, so history stays
 readable to the team.
@@ -202,6 +238,16 @@ Authenticated. Request:
 
 Validate write permission and filename, then atomically create a remote
 history entry. Returns `{ "commit_id", "key_version" }`.
+
+A new file has to be called `.env`, or `.env` followed by `.`, `-` or `_` and a
+suffix of letters, digits, `.`, `-` and `_`. Teammates write it into their own
+folders, so this keeps out paths, Envbyte's own `.envbyte`, and names a terminal
+or Windows would misread. `content` may be up to 2 MiB, which is about 1 MB
+before encryption. `message` must not contain control characters. Each of these
+returns `400`.
+
+`409` is returned when the project's owner has no storage left. Every version
+ever pushed counts.
 
 `key_version` must equal the project's current version; a mismatch is rejected
 with `409 Conflict` naming both. Because the server cannot decrypt, this is the
@@ -239,7 +285,11 @@ file may sit on an older version than the project's current one.
 
 ### `POST /projects/{project_id}/rollback`
 
-Authenticated. Request: `{ "commit_id" }`. Verify that the commit belongs to the same project, atomically make it current, and retain an audit event.
+Authenticated writer operation. Request: `{ "commit_id" }`. Verify that the commit belongs to the same project, atomically make it current, and retain an audit event.
+
+A commit encrypted with a retired project key is refused with `409`: making it
+current would put the file back within reach of whoever that key was retired to
+shut out. The client decrypts it and pushes it again under the current key.
 
 ### `GET /projects/{project_id}/commits`
 
@@ -256,7 +306,7 @@ viewers get `403`. `404` if the commit is not in this project.
 
 ### `GET /projects/{project_id}/audit`
 
-Owner/admin operation returning up to 500 recent membership and environment mutation audit events. Audit metadata must never contain ciphertext, tokens, key material, or
+Owner/admin operation returning the newest 500 changes and the newest 500 pulls, newest first. A person's pulls from one project are recorded at most once an hour. Audit metadata must never contain ciphertext, tokens, key material, or
 plaintext secrets. It records identifiers and the shape of a change: filenames,
 key versions, roles, and counts.
 

@@ -24,21 +24,32 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
+/// Starts a session for an account that has just proved who it is.
+///
+/// The account row is locked while the session is written. A password reset
+/// landing at the same moment therefore either sees this session and ends it,
+/// or has already moved the epoch on, and this is refused.
 pub async fn issue_refresh_token(
     pool: &PgPool,
-    user_id: Uuid,
+    user: &User,
     config: &Config,
 ) -> Result<Zeroizing<String>, ApiError> {
     let token = Zeroizing::new(random_token(32));
-    sqlx::query(
-        "INSERT INTO refresh_sessions (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)",
+    let created = sqlx::query(
+        "INSERT INTO refresh_sessions (id, user_id, token_hash, expires_at)
+         SELECT $1, id, $2, $3 FROM users WHERE id = $4 AND session_epoch = $5 FOR SHARE",
     )
     .bind(Uuid::new_v4())
-    .bind(user_id)
     .bind(hash_token(&token))
     .bind(Utc::now() + Duration::days(config.refresh_token_ttl_days))
+    .bind(user.id)
+    .bind(user.session_epoch)
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if created == 0 {
+        return Err(ApiError::Unauthorized);
+    }
     Ok(token)
 }
 
@@ -49,21 +60,28 @@ pub async fn rotate_refresh_token(
     raw_token: &str,
     config: &Config,
 ) -> Result<(User, Zeroizing<String>), ApiError> {
+    // The account first and then the session, the order a password reset takes
+    // them in. The other way round, the replacement could slip past a reset.
     let user = sqlx::query_as::<_, User>(
-        "SELECT u.id, u.username, u.email, u.password_hash, u.public_key
-         FROM refresh_sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
-         FOR UPDATE OF s",
+        "SELECT id, username, email, password_hash, public_key, session_epoch FROM users
+         WHERE id = (SELECT user_id FROM refresh_sessions WHERE token_hash = $1) FOR SHARE",
     )
     .bind(hash_token(raw_token))
     .fetch_optional(&mut **transaction)
     .await?
     .ok_or(ApiError::Unauthorized)?;
 
-    sqlx::query("UPDATE refresh_sessions SET revoked_at = now() WHERE token_hash = $1")
-        .bind(hash_token(raw_token))
-        .execute(&mut **transaction)
-        .await?;
+    let claimed = sqlx::query(
+        "UPDATE refresh_sessions SET revoked_at = now()
+         WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > now()",
+    )
+    .bind(hash_token(raw_token))
+    .execute(&mut **transaction)
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        return Err(ApiError::Unauthorized);
+    }
 
     let replacement = Zeroizing::new(random_token(32));
     sqlx::query(

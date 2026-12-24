@@ -77,4 +77,7 @@ pub struct MeResponse {
 #[derive(Deserialize)]
 pub struct PublishKeyRequest {
     pub public_key: String,
+    /// Needed only to replace a key that is already there.
+    #[serde(default)]
+    pub password: Option<String>,
 }

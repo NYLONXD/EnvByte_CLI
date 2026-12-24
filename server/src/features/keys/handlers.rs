@@ -41,8 +41,8 @@ pub async fn grants(
     .await?;
     if grants.is_empty() {
         return Err(ApiError::NotFound(
-            "you hold no key for this project; ask an admin to re-invite you so the project \
-             key is sealed to your identity"
+            "you hold no key for this project; ask an admin to run `envbyte rotate`, which seals \
+             one to your identity"
                 .to_string(),
         ));
     }

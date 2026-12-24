@@ -9,6 +9,7 @@
 //! never leaves a half-written credential behind.
 
 pub mod commit_log;
+pub mod gitignore;
 pub mod global_auth;
 pub mod legacy;
 pub mod paths;

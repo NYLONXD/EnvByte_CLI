@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -10,16 +9,8 @@ pub struct User {
     pub email: String,
     pub password_hash: String,
     pub public_key: Option<String>,
-}
-
-#[derive(Debug, Clone, FromRow)]
-pub struct Invitation {
-    pub id: Uuid,
-    pub project_id: Uuid,
-    pub user_id: Uuid,
-    pub email: String,
-    pub expires_at: DateTime<Utc>,
-    pub consumed_at: Option<DateTime<Utc>>,
+    /// Counts password resets. Sessions from before the last one are over.
+    pub session_epoch: i32,
 }
 
 #[derive(Debug, Serialize, FromRow)]

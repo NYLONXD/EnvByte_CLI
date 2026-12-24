@@ -5,6 +5,7 @@
 
 pub mod dto;
 pub mod handlers;
+pub mod invitations;
 
 use axum::{
     routing::{delete, get, post},
@@ -17,7 +18,11 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/projects/{project_id}/collaborators",
-            post(handlers::invite).get(handlers::list),
+            post(invitations::create).get(handlers::list),
+        )
+        .route(
+            "/projects/{project_id}/invitations",
+            get(invitations::pending),
         )
         .route(
             "/projects/{project_id}/collaborators/lookup",

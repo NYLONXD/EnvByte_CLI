@@ -8,6 +8,6 @@ pub mod permissions;
 pub mod session;
 pub mod tokens;
 
-pub use password::{hash_password, verify_password};
+pub use password::PasswordHasher;
 pub use session::{access_token, AuthUser};
 pub use tokens::{hash_token, issue_refresh_token, random_token, rotate_refresh_token};

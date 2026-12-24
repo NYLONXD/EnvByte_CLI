@@ -49,6 +49,13 @@ envbyte init
 envbyte pull
 ```
 
+## A second computer
+
+Your projects are sealed to the key on your first computer. Print it there with
+`envbyte identity export`, then run `envbyte login` on the second one and paste
+it when asked. If the first computer is gone, `envbyte identity replace` makes a
+new key, and an admin of each project runs `envbyte rotate` to let you back in.
+
 ## Offboarding
 
 Removing someone revokes their sessions and deletes their sealed key, but they
@@ -61,13 +68,14 @@ envbyte rotate
 
 `rotate` mints a new key, re-encrypts every file, and seals it only to the
 people who remain. The server applies it all-or-nothing: it refuses a rotation
-that would miss a member or leave a file on the old key.
+that would miss a member or leave a file on the old key. If a member's identity
+key changed since you last sealed to them, `rotate` shows both and asks first.
 
 ## Commands
 
 ```text
 envbyte register | verify | login | logout | whoami | reset-password
-envbyte identity [show | publish | export | replace]
+envbyte identity [show | publish | export | import | replace]
 envbyte create <project> | init [project] | projects
 envbyte push [-m <msg>] [-f <file>] | pull [-f <file>] [--force]
 envbyte commit <msg> | logs [--remote] | rollback --local <id> | --address <id>
@@ -80,15 +88,13 @@ envbyte status | audit
 | Variable | Default | Purpose |
 |---|---|---|
 | `ENVBYTE_SERVER` | `https://api.envbyte.trackedge.in` | API URL; remote servers must use HTTPS |
-| `ENVBYTE_IDENTITY_KEY` | unset | Identity secret for CI, instead of a file |
+| `ENVBYTE_IDENTITY_KEY` | unset | Identity secret, instead of a file |
 | `ENVBYTE_IDENTITY_FILE` | `~/.envbyte-identity` | Where the identity key is stored |
 
-For CI, give the runner its own account and inject its identity key from the
-secret store:
+Your sign-in is only ever sent to the server that issued it. A folder whose
+`.envbyte` names another server is refused.
 
-```bash
-ENVBYTE_IDENTITY_KEY="$ENVBYTE_CI_IDENTITY" envbyte pull -f .env.ci --force
-```
+CI runners are not supported yet: a runner has no way to sign in by itself.
 
 ## Crypto
 

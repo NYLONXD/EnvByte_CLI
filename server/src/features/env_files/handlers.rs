@@ -12,8 +12,10 @@ use crate::{
     error::ApiError,
     features::env_files::{
         dto::{CommitResponse, PullQuery, PushRequest, PushResponse},
+        quota,
         service::{
-            require_current_base, validate_filename, verify_key_version, MAX_ENCRYPTED_CONTENT,
+            require_current_base, validate_filename, validate_message, verify_key_version,
+            MAX_ENCRYPTED_CONTENT,
         },
     },
     security::{
@@ -29,17 +31,12 @@ pub async fn push(
     Json(request): Json<PushRequest>,
 ) -> Result<Json<PushResponse>, ApiError> {
     require_writer(&state.pool, request.project_id, user.id).await?;
-    validate_filename(&request.filename)?;
     if request.content.is_empty() || request.content.len() > MAX_ENCRYPTED_CONTENT {
         return Err(ApiError::BadRequest(
             "invalid encrypted payload size".to_string(),
         ));
     }
-    if request.message.trim().is_empty() || request.message.len() > 500 {
-        return Err(ApiError::BadRequest(
-            "commit message must be 1-500 characters".to_string(),
-        ));
-    }
+    validate_message(&request.message)?;
 
     // A retry of a push that already landed succeeds here, before the base
     // check, which it would now fail against its own commit.
@@ -61,6 +58,13 @@ pub async fn push(
     if let Some(base) = request.base_commit_id {
         require_current_base(base, current_commit)?;
     }
+    quota::require_room(
+        &mut transaction,
+        request.project_id,
+        std::iter::once(request.content.len()),
+        state.config.max_storage_bytes_per_owner,
+    )
+    .await?;
     let version_id = Uuid::new_v4();
     let commit_id = request.commit_id.unwrap_or_else(Uuid::new_v4);
     sqlx::query(
@@ -117,6 +121,7 @@ pub async fn pull(
     .bind(query.project_id)
     .fetch_all(&state.pool)
     .await?;
+    audit::record_pull(&state.pool, user.id, query.project_id).await;
     Ok(Json(files))
 }
 
@@ -141,6 +146,7 @@ pub async fn commit(
     .fetch_optional(&state.pool)
     .await?
     .ok_or_else(|| ApiError::NotFound("commit not found in this project".to_string()))?;
+    audit::record_pull(&state.pool, user.id, project_id).await;
     Ok(Json(file))
 }
 
@@ -174,7 +180,7 @@ async fn lock_file(
     project_id: Uuid,
     filename: &str,
 ) -> Result<(Uuid, Option<Uuid>), ApiError> {
-    sqlx::query(
+    let created = sqlx::query(
         "INSERT INTO env_files (id, project_id, filename) VALUES ($1, $2, $3)
          ON CONFLICT (project_id, filename) DO NOTHING",
     )
@@ -182,7 +188,13 @@ async fn lock_file(
     .bind(project_id)
     .bind(filename)
     .execute(&mut **transaction)
-    .await?;
+    .await?
+    .rows_affected();
+    if created > 0 {
+        // Only new names have to follow the rules. A team that already keeps
+        // an `.envrc` here can go on updating it.
+        validate_filename(filename)?;
+    }
     let (file_id, current_version) = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
         "SELECT id, current_version_id FROM env_files
          WHERE project_id = $1 AND filename = $2 FOR UPDATE",

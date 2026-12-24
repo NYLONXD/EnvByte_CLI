@@ -1,38 +1,38 @@
+//! Limits per client address, for requests that name no account yet.
+
 use std::{
-    collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
     extract::{ConnectInfo, State},
-    http::{HeaderMap, Request, StatusCode},
+    http::{HeaderMap, Request},
     middleware::Next,
     response::{IntoResponse, Response},
-    Json,
 };
-use tokio::sync::Mutex;
+
+use crate::{error::ApiError, infra::throttle::Throttle};
 
 pub struct RateLimiter {
-    limit: u32,
-    window: Duration,
+    clients: Throttle<IpAddr>,
     trusted_proxy_hops: usize,
-    clients: Mutex<HashMap<IpAddr, Window>>,
-}
-
-struct Window {
-    started: Instant,
-    requests: u32,
 }
 
 impl RateLimiter {
     pub fn per_minute(limit: u32) -> Self {
+        Self::new(limit, Duration::from_secs(60))
+    }
+
+    pub fn per_hour(limit: u32) -> Self {
+        Self::new(limit, Duration::from_secs(60 * 60))
+    }
+
+    fn new(limit: u32, window: Duration) -> Self {
         Self {
-            limit: limit.max(1),
-            window: Duration::from_secs(60),
+            clients: Throttle::new(limit, window),
             trusted_proxy_hops: 0,
-            clients: Mutex::new(HashMap::new()),
         }
     }
 
@@ -51,39 +51,44 @@ impl RateLimiter {
             return peer;
         }
         // The chain as the last proxy saw it: forwarded entries, then the peer.
-        let mut chain: Vec<IpAddr> = headers
+        let forwarded: Vec<&str> = headers
             .get_all("x-forwarded-for")
             .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(','))
-            .filter_map(|entry| entry.trim().parse().ok())
+            .map(str::trim)
             .collect();
-        chain.push(peer);
-        let index = chain.len().saturating_sub(1 + self.trusted_proxy_hops);
-        chain[index]
+        let index = forwarded.len().saturating_sub(self.trusted_proxy_hops);
+        // Parsed only once chosen. Skipping entries that do not parse would
+        // shift the count and land on one the client wrote.
+        forwarded
+            .get(index)
+            .and_then(|entry| parse_address(entry))
+            .unwrap_or(peer)
     }
 
-    async fn allow(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let mut clients = self.clients.lock().await;
-        if clients.len() > 10_000 {
-            clients.retain(|_, entry| now.duration_since(entry.started) < self.window);
+    fn allow(&self, ip: IpAddr) -> bool {
+        self.clients.take(network_of(ip))
+    }
+}
+
+/// Some proxies append the port as well.
+fn parse_address(entry: &str) -> Option<IpAddr> {
+    entry
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| entry.parse::<SocketAddr>().ok().map(|socket| socket.ip()))
+}
+
+/// What counts as one client. An IPv6 connection comes with a /64 of its own,
+/// so counting single addresses would hand each client 2^64 allowances.
+fn network_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(address) => {
+            let [a, b, c, d, ..] = address.segments();
+            IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
         }
-        let entry = clients.entry(ip).or_insert(Window {
-            started: now,
-            requests: 0,
-        });
-        if now.duration_since(entry.started) >= self.window {
-            *entry = Window {
-                started: now,
-                requests: 0,
-            };
-        }
-        if entry.requests >= self.limit {
-            return false;
-        }
-        entry.requests += 1;
-        true
+        address => address,
     }
 }
 
@@ -98,13 +103,15 @@ pub async fn enforce(
         .map(|value| value.0.ip())
         .unwrap_or(IpAddr::from([127, 0, 0, 1]));
     let ip = limiter.client_ip(request.headers(), peer);
-    if !limiter.allow(ip).await {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(axum::http::header::RETRY_AFTER, "60")],
-            Json(serde_json::json!({ "error": "rate limit exceeded" })),
+    // For checking ENVBYTE_TRUSTED_PROXY_HOPS: with debug logging on, this
+    // must show your own address and not a proxy's.
+    tracing::debug!(client = %ip, "request from");
+    if !limiter.allow(ip) {
+        return ApiError::too_many(
+            "too many requests from your network",
+            limiter.clients.window(),
         )
-            .into_response();
+        .into_response();
     }
     next.run(request).await
 }
@@ -113,13 +120,26 @@ pub async fn enforce(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn rejects_requests_above_limit() {
+    #[test]
+    fn rejects_requests_above_limit() {
         let limiter = RateLimiter::per_minute(2);
         let ip = IpAddr::from([127, 0, 0, 1]);
-        assert!(limiter.allow(ip).await);
-        assert!(limiter.allow(ip).await);
-        assert!(!limiter.allow(ip).await);
+        assert!(limiter.allow(ip));
+        assert!(limiter.allow(ip));
+        assert!(!limiter.allow(ip));
+    }
+
+    #[test]
+    fn one_ipv6_network_is_one_client() {
+        let limiter = RateLimiter::per_minute(1);
+        let address = |value: &str| value.parse::<IpAddr>().unwrap();
+        assert!(limiter.allow(address("2001:db8:1:2::1")));
+        assert!(!limiter.allow(address("2001:db8:1:2:ffff:ffff:ffff:ffff")));
+        assert!(limiter.allow(address("2001:db8:1:3::1")));
+        // The same IPv4 client, however it is written.
+        assert!(limiter.allow(address("203.0.113.9")));
+        assert!(!limiter.allow(address("::ffff:203.0.113.9")));
+        assert!(limiter.allow(address("203.0.113.10")));
     }
 
     fn forwarded(value: &str) -> HeaderMap {
@@ -141,6 +161,10 @@ mod tests {
         let peer = IpAddr::from([10, 0, 0, 1]);
         let client = IpAddr::from([203, 0, 113, 9]);
         assert_eq!(limiter.client_ip(&forwarded("203.0.113.9"), peer), client);
+        assert_eq!(
+            limiter.client_ip(&forwarded("203.0.113.9:4711"), peer),
+            client
+        );
         // A spoofed entry prepended by the client is skipped.
         assert_eq!(
             limiter.client_ip(&forwarded("1.2.3.4, 203.0.113.9"), peer),
@@ -149,9 +173,23 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_entry_never_exposes_one_the_client_wrote() {
+        let limiter = RateLimiter::per_minute(1).trusting_proxy_hops(1);
+        let peer = IpAddr::from([10, 0, 0, 1]);
+        assert_eq!(
+            limiter.client_ip(&forwarded("1.2.3.4, unknown"), peer),
+            peer
+        );
+    }
+
+    #[test]
     fn falls_back_to_the_leftmost_address_when_the_chain_is_short() {
         let limiter = RateLimiter::per_minute(1).trusting_proxy_hops(2);
         let peer = IpAddr::from([10, 0, 0, 1]);
         assert_eq!(limiter.client_ip(&HeaderMap::new(), peer), peer);
+        assert_eq!(
+            limiter.client_ip(&forwarded("203.0.113.9"), peer),
+            IpAddr::from([203, 0, 113, 9])
+        );
     }
 }

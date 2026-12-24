@@ -7,7 +7,6 @@
 
 use std::{
     collections::HashMap,
-    io::IsTerminal,
     path::{Path, PathBuf},
 };
 
@@ -20,9 +19,11 @@ use crate::{
         crypto::{envelope, keyring::Keyring, open_payload, EncryptedPayload},
         device,
         env_files::{
-            ensure_file_size, scan_env_files, validate_env_filename, write_named_env_file,
+            ensure_file_size, ensure_pushable_size, scan_env_files, validate_env_filename,
+            write_named_env_file,
         },
         env_merge::{self, Side},
+        text::printable,
         workspace::{
             commit_log::{self, LocalCommit},
             project_config::{self, ProjectConfig},
@@ -72,6 +73,7 @@ pub async fn push(
     let mut base = last_synced(&config, &context.project_id, &filename);
 
     for attempt in 0..PUSH_ATTEMPTS {
+        ensure_pushable_size(&filename, &plaintext)?;
         let encrypted = envelope::encrypt(&plaintext, data_key, key_version)?;
         if attempt == 0 {
             ui::step(&format!("Encrypted under project key v{key_version}"));
@@ -193,12 +195,14 @@ pub async fn pull(requested_file: Option<String>, force: bool) -> Result<(), Str
         }
         None => {
             let index = ui::choose("Environment files on the server:", &files, |file| {
-                format!("{} (key v{})", file.filename, file.key_version)
+                format!("{} (key v{})", printable(&file.filename), file.key_version)
             })?;
             &files[index]
         }
     };
     let filename = selected.filename.as_str();
+    // The name came from whoever pushed it, and it decides what is replaced.
+    validate_env_filename(filename)?;
     let server_text = decrypt(&keyring, &selected.content)?;
     let mut config = context.config.clone();
 
@@ -329,7 +333,7 @@ fn settle_local_edits(
     local: &str,
     server: &str,
 ) -> Result<Option<String>, String> {
-    if !std::io::stdin().is_terminal() {
+    if !ui::is_interactive() {
         return Err(format!(
             "{filename} differs from the server copy. Run `envbyte pull` in a terminal to merge, \
              or pass --force to replace it with the server copy."
@@ -388,7 +392,7 @@ fn merge(
         ));
     }
 
-    let interactive = std::io::stdin().is_terminal();
+    let interactive = ui::is_interactive();
     if !plan.conflicts.is_empty() && !interactive {
         let keys: Vec<&str> = plan
             .conflicts
@@ -440,7 +444,7 @@ fn preview(value: Option<&str>) -> String {
     }
     let head: String = chars[..3].iter().collect();
     let tail: String = chars[length - 2..].iter().collect();
-    format!("{head}...{tail} ({length} chars)")
+    printable(&format!("{head}...{tail} ({length} chars)"))
 }
 
 /// The version both sides started from, if it can still be read. Without it
@@ -544,5 +548,7 @@ mod tests {
         assert_eq!(preview(None), "(removed)");
         assert_eq!(preview(Some("short")), "***** (5 chars)");
         assert_eq!(preview(Some("sk_live_0123456789")), "sk_...89 (18 chars)");
+        let clears_the_screen = preview(Some("\u{1b}c-and-more"));
+        assert!(!clears_the_screen.chars().any(char::is_control));
     }
 }

@@ -76,7 +76,7 @@ pub enum Commands {
 
     /// Restore a previous state
     Rollback {
-        /// Roll the server back to this commit
+        /// Roll the server back to this commit, as `logs --remote` shows it
         #[arg(long)]
         address: Option<String>,
         /// Restore the local .env from this local snapshot
@@ -90,7 +90,7 @@ pub enum Commands {
     /// List collaborators, their roles and which project key they hold
     Members,
 
-    /// Remove a collaborator
+    /// Remove a collaborator, or cancel an invitation they have not used
     Remove { user_id: String },
 
     /// Change a collaborator's role (admin, member or viewer)
@@ -138,11 +138,13 @@ pub enum Commands {
 pub enum IdentityAction {
     /// Show this device's identity key (the default)
     Show,
-    /// Publish this device's public key to your account
+    /// Publish this device's public key, if your account has none yet
     Publish,
-    /// Print the secret key, for another machine or CI
+    /// Print the secret key, to set up another computer
     Export,
-    /// Replace this device's identity key
+    /// Use the key exported from your other computer on this one
+    Import,
+    /// Replace your account's identity key with a new one
     Replace,
 }
 
@@ -169,6 +171,7 @@ pub async fn dispatch(command: Commands) -> Result<(), String> {
             IdentityAction::Show => commands::identity::show().await,
             IdentityAction::Publish => commands::identity::publish().await,
             IdentityAction::Export => commands::identity::export().await,
+            IdentityAction::Import => commands::identity::import().await,
             IdentityAction::Replace => commands::identity::replace().await,
         },
         Commands::Register => commands::account::register().await,

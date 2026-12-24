@@ -35,6 +35,19 @@ version still has no release, so that push releases it. Running the workflow by
 hand on any other branch is a dry run that builds every target and publishes
 nothing.
 
+### Approving a release
+
+Without this, a push to `main` that changes the version publishes to every
+channel with nobody looking. To be asked first:
+
+1. GitHub → Settings → Environments → **release** (create it if the first
+   release has not done so yet).
+2. Turn on **Required reviewers** and add yourself.
+
+GitHub then holds each release after the tests and builds, and emails you.
+Approve it on the run's page to publish everything, or reject it to publish
+nothing.
+
 | File | What it does |
 |---|---|
 | `npm/envbyte/` | The `envbyte` npm package: a small launcher that runs the platform binary |

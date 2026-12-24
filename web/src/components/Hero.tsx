@@ -39,8 +39,8 @@ export function Hero() {
           <div data-animate="intro" className="min-w-0">
             <p className="mb-8 max-w-[34em] text-[clamp(1.06rem,1.5vw,1.18rem)] leading-relaxed text-muted">
               Envbyte syncs, versions and rolls back your team's environment files. The file is encrypted on your
-              laptop before it leaves, only the teammates you invite can open it, and the server can't read a single
-              value.
+              laptop before it leaves, only the teammates you invite can open it, and the server only stores the
+              encrypted copy.
             </p>
             <InstallBox />
             <div className="mt-6">

@@ -25,9 +25,9 @@ const ENTRIES: Entry[] = [
     body: "Owner, admin, member and viewer. The log shows who pushed, pulled, invited and rotated, per project.",
   },
   {
-    commands: ["ENVBYTE_IDENTITY_KEY=… envbyte pull"],
-    title: "Made for CI",
-    body: "Give your pipeline an identity of its own, and revoke it exactly like a teammate.",
+    commands: ["envbyte identity export", "envbyte identity import"],
+    title: "Your second computer",
+    body: "Print your key on one computer, paste it on the other, and both can open your projects.",
   },
   {
     commands: ["envbyte remove <user-id>", "envbyte rotate"],
