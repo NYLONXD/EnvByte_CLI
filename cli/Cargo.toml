@@ -58,7 +58,7 @@ hkdf = "0.12"
 rand = "0.8"
 
 # Base64 encoding/decoding
-base64 = "0.22"
+base64 = "0.23"
 
 # SHA hashing
 sha2 = "0.10"

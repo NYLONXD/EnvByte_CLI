@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 argon2 = "0.5"
-base64 = "0.22"
+base64 = "0.23"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros"] }
 chrono = { version = "0.4", features = ["serde"] }
